@@ -26,6 +26,7 @@ jobs:
           .venv\Scripts\collector check
           .venv\Scripts\collector "$PWD\.venv\Scripts\collector.exe" check
           .venv\Scripts\collector sync --days 7 --show
+          .venv\Scripts\collector backfill --from 2026-12-01
           exit 0
       - name: Tests
         shell: powershell

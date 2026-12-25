@@ -16,15 +16,17 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from collector import __main__ as cli
+from collector import sync
 from collector.api import ApiError, GarminApi
-from collector.sync import split_by_day
+from collector.sync import backfill, split_by_day
 from common import endpoints
 from common.db import connect
-from common.synthetic import MISSING_NIGHTS, api_response
+from common.synthetic import END, MISSING_NIGHTS, START, api_response
 
 KEY = "synthetic-key-DO-NOT-LEAK"
 TODAY = date(2026, 3, 12)  # в последних 7 днях две пропущенные ночи: 03-10 и 03-11
 TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
+HRV_PATH = "/hrv-service/hrv/daily/"
 DROP = "обрыв"
 
 
@@ -34,13 +36,15 @@ def make_token(number):
 
 
 class FakeGarmin:
-    """Без заданных ответов отдаёт синтетический сон. planned и planned_token: очередь
-    ответов (статус, заголовки, тело) или DROP, которые уйдут раньше обычных."""
+    """Без заданных ответов отдаёт синтетику. planned (сон), planned_token и planned_for
+    (по началу пути): очереди ответов (статус, заголовки, тело) или DROP, которые уйдут
+    раньше обычных."""
 
     def __init__(self, dataset):
         self.dataset = dataset
         self.planned = []
         self.planned_token = []
+        self.planned_for = {}
         self.tokens = []
         self.requests = []
 
@@ -53,13 +57,31 @@ class FakeGarmin:
                 return 401, {}, f"bad key: {auth}"
             self.tokens.append(make_token(len(self.tokens)))
             return 200, {}, self.tokens[-1]
-        if self.planned:
+        if path == endpoints.SLEEP and self.planned:
             return self.planned.pop(0)
+        for prefix, answers in self.planned_for.items():
+            if path.startswith(prefix) and answers:
+                return answers.pop(0)
         if not self.tokens or auth != f"Bearer {self.tokens[-1]}":
             return 401, {}, f"bad token: {auth}"
-        assert path == endpoints.SLEEP
-        start, end = (date.fromisoformat(query[name][0]) for name in ("startDate", "endDate"))
-        return 200, {}, json.dumps(api_response(self.dataset, endpoints.SLEEP, start, end))
+        return self.data(path, {name: values[0] for name, values in query.items()})
+
+    def data(self, path, query):
+        if path == endpoints.DAILY_SUMMARY:
+            endpoint = path
+            start = end = date.fromisoformat(query["calendarDate"])
+        elif path.startswith(HRV_PATH):
+            endpoint = endpoints.HRV
+            start, end = map(date.fromisoformat, path.removeprefix(HRV_PATH).split("/"))
+        else:
+            assert path in (endpoints.SLEEP, endpoints.ACTIVITIES), path
+            endpoint = path
+            start, end = (date.fromisoformat(query[name]) for name in ("startDate", "endDate"))
+        body = api_response(self.dataset, endpoint, start, end)
+        if endpoint == endpoints.ACTIVITIES:
+            first = int(query["start"])
+            body = body[first:first + int(query["limit"])]
+        return (204, {}, "") if body is None else (200, {}, json.dumps(body))
 
     def count(self, path):
         return sum(request[1] == path for request in self.requests)
@@ -120,10 +142,19 @@ def query(tmp_path, sql):
         conn.close()
 
 
-def saved(tmp_path):
+def everything_saved(tmp_path):
     rows = query(tmp_path, "SELECT endpoint, date_key, payload_json FROM raw_payloads")
-    assert {endpoint for endpoint, _, _ in rows} <= {endpoints.SLEEP}
-    return {day: json.loads(payload) for _, day, payload in rows}
+    return {(endpoint, day): json.loads(payload) for endpoint, day, payload in rows}
+
+
+def saved(tmp_path, endpoint=endpoints.SLEEP):
+    return {day: item for (path, day), item in everything_saved(tmp_path).items()
+            if path == endpoint}
+
+
+def expected(dataset, start, end):
+    return {(endpoint, day.isoformat()): item for (endpoint, day), item in dataset.raw.items()
+            if start <= day <= end}
 
 
 def runs(tmp_path):
@@ -159,14 +190,12 @@ def test_unusable_key_makes_no_requests(garmin, monkeypatch, capsys, key):
         assert key not in capsys.readouterr().err
 
 
-def test_seven_days_of_sleep_are_saved_unchanged(garmin, dataset, tmp_path):
+def test_seven_days_are_saved_unchanged(garmin, dataset, tmp_path):
     assert cli.main(["sync", "--days", "7"]) == 0
-    days = [TODAY - timedelta(days=n) for n in range(7)]
-    assert saved(tmp_path) == {
-        day.isoformat(): dataset.raw[endpoints.SLEEP, day] for day in days
-    }
+    assert everything_saved(tmp_path) == expected(dataset, date(2026, 3, 6), TODAY)
     assert saved(tmp_path)[MISSING_NIGHTS[1].isoformat()] is None
-    assert garmin.requests[-1][2] == {"startDate": ["2026-03-06"], "endDate": ["2026-03-12"]}
+    sleep = [query for _, path, query in garmin.requests if path == endpoints.SLEEP]
+    assert sleep == [{"startDate": ["2026-03-06"], "endDate": ["2026-03-12"]}]
     assert runs(tmp_path) == [("collector", "ok", None)]
 
 
@@ -177,9 +206,10 @@ def test_default_is_three_days(garmin, tmp_path):
 
 def test_second_sync_adds_no_rows_and_reuses_token(garmin, tmp_path):
     assert cli.main(["sync"]) == 0
-    before = saved(tmp_path)
+    before = everything_saved(tmp_path)
+    assert len(before) == 3 * len(endpoints.ALL)
     assert cli.main(["sync"]) == 0
-    assert saved(tmp_path) == before
+    assert everything_saved(tmp_path) == before
     assert garmin.count(TOKEN_PATH) == 1
 
 
@@ -281,28 +311,37 @@ def test_unexpected_body_saves_nothing(garmin, tmp_path, body):
 def test_two_records_for_one_day_are_not_guessed():
     item = {"calendarDate": "2026-03-12"}
     with pytest.raises(ApiError, match="две записи"):
-        split_by_day([item, item], TODAY, TODAY)
+        split_by_day("сон", [item, item], TODAY, TODAY)
 
 
 def test_interrupted_run_is_closed_in_log(garmin, tmp_path, monkeypatch):
     def interrupt(*args):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli, "sync_sleep", interrupt)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(["sync"])
+    monkeypatch.setattr(cli, "sync_days", interrupt)
+    assert cli.main(["sync"]) == 130
     assert runs(tmp_path) == [("collector", "error", "KeyboardInterrupt")]
 
 
-def test_show_prints_saved_nights(garmin, dataset, capsys):
+def test_show_prints_saved_days(garmin, dataset, capsys):
     assert cli.main(["sync", "--days", "7", "--show"]) == 0
-    out = capsys.readouterr().out.splitlines()
-    assert len(out) == 7
-    assert out[4] == "2026-03-10  нет данных"
-    night = dataset.raw[endpoints.SLEEP, TODAY]
-    started = night["sleepStartTimestampLocal"][:16].replace("T", " ")
-    assert f"начало: {started}  " in out[6]
-    assert out[6].endswith(f"оценка: {night['sleepScores']['overall']['value']}")
+    out = capsys.readouterr().out
+    metrics = {row["date"]: row for row in dataset.metrics}
+    today, missing = metrics["2026-03-12"], metrics["2026-03-10"]
+    started = dataset.raw[endpoints.SLEEP, TODAY]["sleepStartTimestampLocal"]
+    seconds = today["sleep_seconds"]
+    training = dataset.raw[endpoints.ACTIVITIES, TODAY][0]
+    assert (
+        f"2026-03-12  сон: {seconds // 3600} ч {seconds % 3600 // 60:02} мин"
+        f"  начало: {started[:16].replace('T', ' ')}  оценка: {today['sleep_score']}"
+        f"  HRV: {today['hrv_night_avg']}\n"
+        f"            пульс покоя: {today['resting_hr']}  стресс: {today['stress_avg']}"
+        f"  Body Battery: {today['body_battery_min']}..{today['body_battery_max']}"
+        f"  шаги: {today['steps']}\n"
+        f"            тренировка: bouldering  {training['startTimeLocal']}"
+    ) in out
+    assert "2026-03-10  сон: нет  начало: нет  оценка: нет  HRV: нет\n" in out
+    assert f"пульс покоя: {missing['resting_hr']} " in out
 
 
 @pytest.mark.parametrize(
@@ -324,7 +363,7 @@ def test_show_without_score(garmin, capsys, scores):
     item = {"calendarDate": "2026-03-12", "sleepTimeSeconds": 3600, "sleepScores": scores}
     garmin.planned = [(200, {}, json.dumps([item]))]
     assert cli.main(["sync", "--days", "1", "--show"]) == 0
-    assert capsys.readouterr().out.endswith("сон: 1 ч 00 мин  начало: нет  оценка: нет\n")
+    assert "сон: 1 ч 00 мин  начало: нет  оценка: нет  " in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("days", ["0", "32", "-1", "x"])
@@ -440,3 +479,194 @@ def test_own_exe_path_in_arguments_is_ignored(tmp_path):
     error = result.stderr.decode()
     assert "invalid choice" not in error
     assert "GARMIN_PERSONAL_API_KEY не задан" in error
+
+
+def test_one_broken_endpoint_does_not_stop_others(garmin, dataset, tmp_path):
+    garmin.planned_for = {HRV_PATH: [(403, {}, "")]}
+    assert cli.main(["sync"]) == 1
+    wanted = expected(dataset, date(2026, 3, 10), TODAY)
+    assert everything_saved(tmp_path) == {
+        key: item for key, item in wanted.items() if key[0] != endpoints.HRV
+    }
+    assert runs(tmp_path) == [("collector", "error", "HRV: HTTP 403")]
+
+
+def test_rate_limit_stops_all_requests(garmin, tmp_path):
+    garmin.planned_for = {HRV_PATH: [(429, {"Retry-After": "3600"}, "")]}
+    assert cli.main(["sync"]) == 1
+    assert garmin.count(endpoints.SLEEP) == 1
+    assert garmin.count(endpoints.ACTIVITIES) == garmin.count(endpoints.DAILY_SUMMARY) == 0
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        (HRV_PATH, "[]"),
+        (HRV_PATH, '{"hrvSummaries": {}}'),
+        (endpoints.ACTIVITIES, ""),
+        (endpoints.ACTIVITIES, "{}"),
+        (endpoints.ACTIVITIES, '[{"activityId": 1}]'),
+        (endpoints.ACTIVITIES, '[{"startTimeLocal": "2026-01-01 10:00:00"}]'),
+        (endpoints.DAILY_SUMMARY, "[]"),
+        (endpoints.DAILY_SUMMARY, '{"calendarDate": "2026-01-01"}'),
+    ],
+)
+def test_unexpected_body_of_other_endpoints(garmin, tmp_path, path, body):
+    garmin.planned_for = {path: [(200, {}, body)]}
+    assert cli.main(["sync", "--days", "1"]) == 1
+    assert len(everything_saved(tmp_path)) == len(endpoints.ALL) - 1
+
+
+def test_deleted_activity_disappears(garmin, tmp_path):
+    assert cli.main(["sync", "--days", "1"]) == 0
+    assert saved(tmp_path, endpoints.ACTIVITIES)["2026-03-12"]
+    garmin.planned_for = {endpoints.ACTIVITIES: [(200, {}, "[]")]}
+    assert cli.main(["sync", "--days", "1"]) == 0
+    assert saved(tmp_path, endpoints.ACTIVITIES) == {"2026-03-12": []}
+
+
+def test_activities_are_read_page_by_page(garmin, tmp_path):
+    items = [{"activityId": n, "startTimeLocal": "2026-03-12 10:00:00"} for n in range(150)]
+    # Между страницами появилась новая тренировка: последняя первой страницы пришла снова
+    garmin.planned_for = {
+        endpoints.ACTIVITIES: [
+            (200, {}, json.dumps(items[:99])), (200, {}, json.dumps(items[98:])),
+        ]
+    }
+    assert cli.main(["sync", "--days", "1"]) == 0
+    assert saved(tmp_path, endpoints.ACTIVITIES) == {"2026-03-12": items}
+    starts = [query["start"] for _, path, query in garmin.requests if path == endpoints.ACTIVITIES]
+    assert starts == [["0"], ["99"]]
+
+
+@pytest.fixture
+def history(garmin, monkeypatch):
+    """Вся синтетика: 60 дней, три окна. Паузы между запросами не ждём."""
+    monkeypatch.setattr(cli, "local_today", lambda: END)
+    garmin.backfill_pauses = []
+    monkeypatch.setattr(
+        cli, "backfill", lambda *args: backfill(*args, sleep=garmin.backfill_pauses.append)
+    )
+    return garmin
+
+
+BACKFILL = ["backfill", "--from", START.isoformat()]
+
+
+def test_backfill_loads_whole_history(history, dataset, tmp_path):
+    assert cli.main(BACKFILL) == 0
+    assert everything_saved(tmp_path) == expected(dataset, START, END)
+    windows = [query for _, path, query in history.requests if path == endpoints.SLEEP]
+    assert windows == [
+        {"startDate": ["2026-03-19"], "endDate": ["2026-04-15"]},
+        {"startDate": ["2026-02-19"], "endDate": ["2026-03-18"]},
+        {"startDate": ["2026-02-15"], "endDate": ["2026-02-18"]},
+    ]
+    assert len(history.backfill_pauses) == len(history.requests) - 1  # кроме токена
+    assert runs(tmp_path) == [("collector_backfill", "ok", None)]
+
+
+def test_second_backfill_requests_nothing(history, tmp_path):
+    assert cli.main(BACKFILL) == 0
+    before, count = everything_saved(tmp_path), len(history.requests)
+    assert cli.main(BACKFILL) == 0
+    assert len(history.requests) == count
+    assert everything_saved(tmp_path) == before
+
+
+@pytest.mark.parametrize("failure", [(429, {"Retry-After": "3600"}, ""), DROP])
+def test_interrupted_backfill_continues(history, dataset, tmp_path, capsys, failure):
+    original, summaries = history.answer, []
+
+    def fail_on_fortieth_summary(method, path, query, auth):
+        if path == endpoints.DAILY_SUMMARY:
+            summaries.append(query["calendarDate"][0])
+            if len(summaries) >= 40:
+                return failure
+        return original(method, path, query, auth)
+
+    history.answer = fail_on_fortieth_summary
+    assert cli.main(BACKFILL) == 1
+    assert "Повторите ту же команду" in capsys.readouterr().err
+    assert len(saved(tmp_path, endpoints.DAILY_SUMMARY)) == 39
+    assert runs(tmp_path)[0][:2] == ("collector_backfill", "error")
+
+    history.answer = original
+    history.requests.clear()
+    assert cli.main(BACKFILL) == 0
+    assert everything_saved(tmp_path) == expected(dataset, START, END)
+    # Уже загруженное второй раз не запрашивали
+    assert history.count(endpoints.DAILY_SUMMARY) == 60 - 39
+    assert history.count(endpoints.SLEEP) == 1
+
+
+def test_ctrl_c_during_backfill_continues(history, dataset, tmp_path, monkeypatch):
+    calls = []
+
+    def interrupt(seconds):
+        calls.append(seconds)
+        if len(calls) == 20:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "backfill", lambda *args: backfill(*args, sleep=interrupt))
+    assert cli.main(BACKFILL) == 130
+    assert 0 < len(everything_saved(tmp_path)) < 240
+    assert cli.main(BACKFILL) == 0
+    assert everything_saved(tmp_path) == expected(dataset, START, END)
+
+
+def test_days_saved_too_early_are_requested_again(history, tmp_path, monkeypatch):
+    # История загружена вечером 15 апреля: последние три дня ещё могут измениться
+    monkeypatch.setattr(sync, "utc_now_iso", lambda: "2026-04-15T20:00:00Z")
+    assert cli.main(BACKFILL) == 0
+    history.requests.clear()
+    assert cli.main(BACKFILL) == 0
+    assert {query["calendarDate"][0] for _, path, query in history.requests
+            if path == endpoints.DAILY_SUMMARY} == {"2026-04-13", "2026-04-14", "2026-04-15"}
+
+
+def test_backfill_skips_one_bad_window(history, dataset, tmp_path):
+    history.planned = [(200, {}, "<html>")]
+    assert cli.main(BACKFILL) == 1
+    assert len(everything_saved(tmp_path)) == 240 - 28
+    assert cli.main(BACKFILL) == 0
+    assert everything_saved(tmp_path) == expected(dataset, START, END)
+
+
+def test_backfill_gives_up_when_garmin_is_down(history, tmp_path):
+    down = [(500, {}, "")] * 99
+    history.planned_for = {path: list(down) for path in
+                           (endpoints.SLEEP, HRV_PATH, endpoints.ACTIVITIES)}
+    assert cli.main(BACKFILL) == 1
+    assert history.count(endpoints.DAILY_SUMMARY) == 0
+    assert everything_saved(tmp_path) == {}
+
+
+@pytest.mark.parametrize("start", ["2026-02-30", "15.02.2026", "2026-04-16"])
+def test_bad_backfill_date_is_rejected(history, start):
+    with pytest.raises(SystemExit):
+        cli.main(["backfill", "--from", start])
+    assert history.requests == []
+
+
+@pytest.mark.parametrize("answer", [(401, {}, ""), (429, {}, ""), DROP])
+def test_common_failure_stops_the_run(garmin, answer):
+    garmin.planned = [answer] * 5
+    assert cli.main(["sync"]) == 1
+    assert {path for _, path, _ in garmin.requests} == {TOKEN_PATH, endpoints.SLEEP}
+
+
+def test_broken_token_service_stops_the_run(garmin):
+    garmin.planned_token = [(500, {}, "")] * 9
+    assert cli.main(["sync"]) == 1
+    assert len(garmin.requests) == 3
+
+
+def test_only_errors_in_a_row_stop_the_run(garmin, tmp_path):
+    refused = [(403, {}, "")]
+    garmin.planned_for = {
+        endpoints.SLEEP: list(refused), HRV_PATH: list(refused),
+        endpoints.DAILY_SUMMARY: list(refused),
+    }
+    assert cli.main(["sync"]) == 1
+    assert len(saved(tmp_path, endpoints.DAILY_SUMMARY)) == 2

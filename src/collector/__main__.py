@@ -1,9 +1,8 @@
 """Команды сборщика.
 
-collector check                    проверить ключ
-collector sync [--days N] [--show] забрать последние N дней (по умолчанию 3)
-
-Пока загружается только сон. Остальные метрики и backfill появятся после проверки.
+collector check                      проверить ключ
+collector sync [--days N] [--show]   забрать последние N дней (по умолчанию 3)
+collector backfill --from YYYY-MM-DD загрузить историю; повторный запуск продолжает
 """
 
 import argparse
@@ -14,11 +13,19 @@ import sqlite3
 import sys
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PureWindowsPath
+from typing import Any
 
 from dotenv import dotenv_values, load_dotenv
 
 from collector.api import ApiError, GarminApi
-from collector.sync import logged_run, sync_sleep
+from collector.sync import (
+    BACKFILL_SERVICE,
+    WINDOW_DAYS,
+    backfill,
+    days_between,
+    logged_run,
+    sync_days,
+)
 from common import endpoints
 from common.db import connect
 from common.migrate import migrate
@@ -26,13 +33,24 @@ from common.timeutil import LOCAL_TZ, local_today
 
 KEY_NAME = "GARMIN_PERSONAL_API_KEY"
 ENV_FILE = ".env"
-MAX_DAYS = 31  # больше Garmin за один запрос сна не отдаёт
+MAX_DAYS = WINDOW_DAYS
+RESUME_HINT = "Загруженное сохранено. Повторите ту же команду, чтобы продолжить."
 
 
 def days_count(text: str) -> int:
     if not text.isdecimal() or not 1 <= int(text) <= MAX_DAYS:
         raise argparse.ArgumentTypeError(f"нужно число от 1 до {MAX_DAYS}")
     return int(text)
+
+
+def past_date(text: str) -> date:
+    try:
+        day = date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("нужна дата в виде YYYY-MM-DD") from None
+    if day > local_today():
+        raise argparse.ArgumentTypeError("дата ещё не наступила")
+    return day
 
 
 def make_api() -> GarminApi:
@@ -71,32 +89,63 @@ def sync(days: int, show: bool) -> None:
     try:
         migrate(conn)
         with logged_run(conn), make_api() as api:
-            sync_sleep(conn, api, start, end)
+            sync_days(conn, api, start, end)
         if show:
-            show_sleep(conn, start, end)
+            show_days(conn, start, end)
     finally:
         conn.close()
 
 
-def show_sleep(conn: sqlite3.Connection, start: date, end: date) -> None:
-    """Показать сохранённый сон, чтобы сверить его с Garmin Connect."""
-    rows = conn.execute(
-        "SELECT date_key, payload_json FROM raw_payloads "
-        "WHERE endpoint = ? AND date_key BETWEEN ? AND ? ORDER BY date_key",
-        (endpoints.SLEEP, start.isoformat(), end.isoformat()),
-    )
-    for day, payload in rows:
-        item = json.loads(payload)
-        if item is None:
-            print(f"{day}  нет данных")
-            continue
-        seconds = item.get("sleepTimeSeconds")
+def run_backfill(start: date) -> None:
+    conn = connect()
+    try:
+        migrate(conn)
+        with logged_run(conn, BACKFILL_SERVICE), make_api() as api:
+            backfill(conn, api, start, local_today())
+    finally:
+        conn.close()
+    print(f"История с {start} загружена.")
+
+
+def show_days(conn: sqlite3.Connection, start: date, end: date) -> None:
+    """Показать сохранённые дни, чтобы сверить их с Garmin Connect."""
+
+    def payload(endpoint: str, day: str) -> Any:
+        row = conn.execute(
+            "SELECT payload_json FROM raw_payloads WHERE endpoint = ? AND date_key = ?",
+            (endpoint, day),
+        ).fetchone()
+        return json.loads(row["payload_json"]) if row else None
+
+    def text(value: Any) -> str:
+        return "нет" if value is None else str(value)
+
+    for day in days_between(start, end):
+        sleep = payload(endpoints.SLEEP, day) or {}
+        hrv = payload(endpoints.HRV, day) or {}
+        summary = payload(endpoints.DAILY_SUMMARY, day) or {}
+        activities = payload(endpoints.ACTIVITIES, day) or []
+        seconds = sleep.get("sleepTimeSeconds")
         length = "нет" if seconds is None else f"{seconds // 3600} ч {seconds % 3600 // 60:02} мин"
-        score = ((item.get("sleepScores") or {}).get("overall") or {}).get("value")
+        score = ((sleep.get("sleepScores") or {}).get("overall") or {}).get("value")
         print(
-            f"{day}  сон: {length}  начало: {local_clock(item.get('sleepStartTimestampGMT'))}"
-            f"  оценка: {'нет' if score is None else score}"
+            f"{day}  сон: {length}  начало: {local_clock(sleep.get('sleepStartTimestampGMT'))}"
+            f"  оценка: {text(score)}  HRV: {text(hrv.get('lastNightAvg'))}"
         )
+        print(
+            f"            пульс покоя: {text(summary.get('restingHeartRate'))}"
+            f"  стресс: {text(summary.get('averageStressLevel'))}"
+            f"  Body Battery: {text(summary.get('bodyBatteryLowestValue'))}"
+            f"..{text(summary.get('bodyBatteryHighestValue'))}"
+            f"  шаги: {text(summary.get('totalSteps'))}"
+        )
+        for item in activities:
+            kind = (item.get("activityType") or {}).get("typeKey")
+            minutes = None if item.get("duration") is None else round(item["duration"] / 60)
+            print(
+                f"            тренировка: {text(kind)}  {item['startTimeLocal']}"
+                f"  минут: {text(minutes)}  средний пульс: {text(item.get('averageHR'))}"
+            )
 
 
 def local_clock(value: int | str | None) -> str:
@@ -128,18 +177,31 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("check", help="проверить ключ Garmin")
     sync_parser = commands.add_parser("sync", help="забрать последние дни")
     sync_parser.add_argument("--days", type=days_count, default=3, help="по умолчанию 3")
-    sync_parser.add_argument("--show", action="store_true", help="показать сохранённый сон")
+    sync_parser.add_argument("--show", action="store_true", help="показать сохранённые дни")
+    backfill_parser = commands.add_parser("backfill", help="загрузить историю")
+    backfill_parser.add_argument(
+        "--from", dest="start", type=past_date, required=True, metavar="YYYY-MM-DD"
+    )
     args = parser.parse_args(argv)
 
     try:
         if args.command == "check":
             check()
-        else:
+        elif args.command == "sync":
             sync(args.days, args.show)
+        else:
+            run_backfill(args.start)
+    except KeyboardInterrupt:
+        print("Прервано.", file=sys.stderr)
+        if args.command == "backfill":
+            print(RESUME_HINT, file=sys.stderr)
+        return 130
     except ApiError as error:
         print(f"Ошибка: {error}", file=sys.stderr)
         if not os.environ.get(KEY_NAME, "").strip():
             print(missing_key_hint(), file=sys.stderr)
+        elif args.command == "backfill":
+            print(RESUME_HINT, file=sys.stderr)
         return 1
     return 0
 
