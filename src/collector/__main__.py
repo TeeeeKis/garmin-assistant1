@@ -101,9 +101,8 @@ def entry() -> None:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")
     try:
-        # Переменные окружения важнее файла: в Docker их задаёт Compose.
-        # utf-8-sig: редакторы Windows могут поставить в начало файла метку BOM
-        load_dotenv(".env", interpolate=False, encoding="utf-8-sig")
+        # Переменные окружения важнее файла: в Docker их задаёт Compose
+        load_dotenv(".env", interpolate=False)
     except UnicodeDecodeError:
         sys.exit("Ошибка: файл .env не в UTF-8, сохраните его в этой кодировке")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

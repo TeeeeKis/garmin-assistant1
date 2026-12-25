@@ -13,7 +13,7 @@ dependencies = [
     # Официальный клиент Garmin
     "garmin-connect-personal-api-python>=1.1,<2",
     "requests>=2.31,<3",
-    "python-dotenv>=1",
+    "python-dotenv>=1.2.4",
 ]
 
 [project.scripts]

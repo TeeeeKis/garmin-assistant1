@@ -364,8 +364,10 @@ def test_env_file_in_other_encoding_is_explained(tmp_path):
     assert "UTF-8" in error and "Traceback" not in error and KEY not in error
 
 
-def test_old_windows_encoding_does_not_crash(tmp_path):
-    result = run_command(tmp_path, "check", PYTHONIOENCODING="cp1252")
-    assert result.returncode == 1
-    assert b"GARMIN_PERSONAL_API_KEY" in result.stderr
-    assert b"Traceback" not in result.stderr
+def test_old_windows_encoding_does_not_crash(garmin, tmp_path):
+    home = {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    result = run_command(
+        tmp_path, "check", GARMIN_PERSONAL_API_KEY=KEY, PYTHONIOENCODING="cp1252", **home
+    )
+    assert result.returncode == 0, result.stderr
+    assert b"?" in result.stdout
