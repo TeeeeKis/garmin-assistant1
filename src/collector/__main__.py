@@ -12,7 +12,7 @@ import logging
 import os
 import sqlite3
 import sys
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PureWindowsPath
 
 from dotenv import dotenv_values, load_dotenv
@@ -92,10 +92,24 @@ def show_sleep(conn: sqlite3.Connection, start: date, end: date) -> None:
             continue
         seconds = item.get("sleepTimeSeconds")
         length = "нет" if seconds is None else f"{seconds // 3600} ч {seconds % 3600 // 60:02} мин"
+        score = ((item.get("sleepScores") or {}).get("overall") or {}).get("value")
         print(
-            f"{day}  сон: {length}  начало: {item.get('sleepStartTimestampLocal')}"
-            f"  sleepScores: {json.dumps(item.get('sleepScores'), ensure_ascii=False)}"
+            f"{day}  сон: {length}  начало: {local_clock(item.get('sleepStartTimestampGMT'))}"
+            f"  оценка: {'нет' if score is None else score}"
         )
+
+
+def local_clock(value: int | str | None) -> str:
+    """Время по Берлину. Garmin присылает миллисекунды, а в Swagger указана строка."""
+    if value is None:
+        return "нет"
+    if isinstance(value, str):
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+    else:
+        moment = datetime.fromtimestamp(value / 1000, UTC)
+    return f"{moment.astimezone(LOCAL_TZ):%Y-%m-%d %H:%M}"
 
 
 def drop_own_path(argv: list[str]) -> list[str]:

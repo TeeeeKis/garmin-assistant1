@@ -299,7 +299,32 @@ def test_show_prints_saved_nights(garmin, dataset, capsys):
     out = capsys.readouterr().out.splitlines()
     assert len(out) == 7
     assert out[4] == "2026-03-10  нет данных"
-    assert "overall" in out[6]
+    night = dataset.raw[endpoints.SLEEP, TODAY]
+    started = night["sleepStartTimestampLocal"][:16].replace("T", " ")
+    assert f"начало: {started}  " in out[6]
+    assert out[6].endswith(f"оценка: {night['sleepScores']['overall']['value']}")
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        (1774735200000, "2026-03-28 23:00"),  # до перевода часов: UTC+1
+        (1774832400000, "2026-03-30 03:00"),  # после: UTC+2
+        ("2026-03-28T22:00:00Z", "2026-03-28 23:00"),
+        ("2026-03-28T22:00:00", "2026-03-28 23:00"),
+        (None, "нет"),
+    ],
+)
+def test_sleep_start_is_shown_in_berlin_time(value, shown):
+    assert cli.local_clock(value) == shown
+
+
+@pytest.mark.parametrize("scores", [None, {}, {"overall": None}, {"overall": {}}])
+def test_show_without_score(garmin, capsys, scores):
+    item = {"calendarDate": "2026-03-12", "sleepTimeSeconds": 3600, "sleepScores": scores}
+    garmin.planned = [(200, {}, json.dumps([item]))]
+    assert cli.main(["sync", "--days", "1", "--show"]) == 0
+    assert capsys.readouterr().out.endswith("сон: 1 ч 00 мин  начало: нет  оценка: нет\n")
 
 
 @pytest.mark.parametrize("days", ["0", "32", "-1", "x"])
