@@ -81,7 +81,9 @@ def test_parallel_migrate(tmp_path):
     for thread in threads:
         thread.join()
     assert errors == []
-    assert sorted(results) == [[], [], [], [], [], [1, 2]]
+    # Миграции могут достаться разным потокам, но каждая применяется ровно один раз.
+    assert len(results) == 6
+    assert sorted(number for applied in results for number in applied) == [1, 2]
 
 
 def test_connect_waits_while_new_database_is_locked(tmp_path):
@@ -180,16 +182,23 @@ def test_upgrade_from_first_version_keeps_data(tmp_path):
     conn.close()
 
 
-def add_message(db, day="2026-03-01", kind="report", status="sending", sent_at=None):
-    db.execute("INSERT INTO bot_messages VALUES (?, ?, ?, ?, ?)", (day, kind, status, NOW, sent_at))
+def add_message(
+    db, day="2026-03-01", kind="report", status="sending", claimed_at=NOW, sent_at=None
+):
+    db.execute(
+        "INSERT INTO bot_messages VALUES (?, ?, ?, ?, ?)", (day, kind, status, claimed_at, sent_at)
+    )
 
 
 def test_bot_message_is_claimed_once_per_day_and_kind(db):
     add_message(db)
     add_message(db, kind="no_data")
     add_message(db, day="2026-03-02")
+    later = "2026-03-01T09:30:00Z"  # перезапуск занимает строку уже в другое время
     with pytest.raises(sqlite3.IntegrityError):
-        add_message(db, status="sent", sent_at=NOW)
+        add_message(db, claimed_at=later)
+    with pytest.raises(sqlite3.IntegrityError):
+        add_message(db, status="sent", claimed_at=later, sent_at=later)
     db.execute("UPDATE bot_messages SET status = 'sent', sent_at = ? WHERE kind = 'report'", (NOW,))
 
 
