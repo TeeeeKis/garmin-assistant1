@@ -3,6 +3,9 @@
 import base64
 import json
 import logging
+import os
+import subprocess
+import sys
 import threading
 import time
 from datetime import UTC, date, datetime, timedelta
@@ -334,3 +337,35 @@ def test_malformed_token_is_not_shown(garmin, tmp_path, capsys):
     assert cli.main(["sync"]) == 1
     assert "InvalidHeader" in runs(tmp_path)[0][2]
     assert "SIGNATURE" not in capsys.readouterr().err + runs(tmp_path)[0][2]
+
+
+def run_command(folder, *args, **env):
+    """Команда отдельным процессом, как её запускает пользователь."""
+    clean = {name: value for name, value in os.environ.items() if name != "GARMIN_PERSONAL_API_KEY"}
+    return subprocess.run(
+        [sys.executable, "-m", "collector", *args],
+        cwd=folder, env={**clean, **env}, capture_output=True,
+    )
+
+
+def test_env_file_with_bom_is_read(garmin, tmp_path):
+    (tmp_path / ".env").write_text(f"GARMIN_PERSONAL_API_KEY={KEY}\r\n", encoding="utf-8-sig")
+    home = {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    result = run_command(tmp_path, "check", PYTHONIOENCODING="utf-8", **home)
+    assert result.returncode == 0, result.stderr.decode()
+    assert garmin.count(TOKEN_PATH) == 1
+
+
+def test_env_file_in_other_encoding_is_explained(tmp_path):
+    (tmp_path / ".env").write_text(f"GARMIN_PERSONAL_API_KEY={KEY}\n", encoding="utf-16")
+    result = run_command(tmp_path, "check", PYTHONIOENCODING="utf-8")
+    assert result.returncode == 1
+    error = result.stderr.decode()
+    assert "UTF-8" in error and "Traceback" not in error and KEY not in error
+
+
+def test_old_windows_encoding_does_not_crash(tmp_path):
+    result = run_command(tmp_path, "check", PYTHONIOENCODING="cp1252")
+    assert result.returncode == 1
+    assert b"GARMIN_PERSONAL_API_KEY" in result.stderr
+    assert b"Traceback" not in result.stderr

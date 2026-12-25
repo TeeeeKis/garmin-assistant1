@@ -97,8 +97,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def entry() -> None:
-    # Переменные окружения важнее файла: в Docker их задаёт Compose
-    load_dotenv(".env", interpolate=False)
+    # Windows при выводе в файл берёт старую кодировку. Без кириллицы в ней print упал бы
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")
+    try:
+        # Переменные окружения важнее файла: в Docker их задаёт Compose.
+        # utf-8-sig: редакторы Windows могут поставить в начало файла метку BOM
+        load_dotenv(".env", interpolate=False, encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        sys.exit("Ошибка: файл .env не в UTF-8, сохраните его в этой кодировке")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     sys.exit(main())
 
