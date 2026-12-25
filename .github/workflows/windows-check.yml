@@ -1,0 +1,38 @@
+name: windows-check
+on:
+  push:
+    branches: [claude/project-thread-g3zezl]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Commands as the user runs them (no key)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          python -m venv .venv
+          .venv\Scripts\python -m pip install -q -e ".[dev]"
+          copy .env.example .env
+          Get-Content .venv\Scripts\collector-script.py -ErrorAction SilentlyContinue
+          Add-Content src\collector\__init__.py "import sys; print('ARGV', sys.argv, sys.orig_argv)"
+          foreach ($i in 1..3) {
+            cmd /c ".venv\Scripts\collector check 2>&1"
+            .venv\Scripts\collector check
+            .venv\Scripts\collector sync --days 7 --show
+            .venv\Scripts\collector.exe check
+          }
+          git checkout src
+          exit 0
+      - name: Tests
+        shell: powershell
+        run: .venv\Scripts\python -m pytest -q

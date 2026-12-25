@@ -13,8 +13,9 @@ import os
 import sqlite3
 import sys
 from datetime import date, timedelta
+from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 from collector.api import ApiError, GarminApi
 from collector.sync import logged_run, sync_sleep
@@ -23,6 +24,8 @@ from common.db import connect
 from common.migrate import migrate
 from common.timeutil import LOCAL_TZ, local_today
 
+KEY_NAME = "GARMIN_PERSONAL_API_KEY"
+ENV_FILE = ".env"
 MAX_DAYS = 31  # больше Garmin за один запрос сна не отдаёт
 
 
@@ -33,7 +36,26 @@ def days_count(text: str) -> int:
 
 
 def make_api() -> GarminApi:
-    return GarminApi(os.environ.get("GARMIN_PERSONAL_API_KEY", ""))
+    return GarminApi(os.environ.get(KEY_NAME, ""))
+
+
+def missing_key_hint() -> str:
+    """Почему ключ не найден. Само значение не показываем."""
+    path = Path(ENV_FILE).resolve()
+    if not path.is_file():
+        hint = f"Файла {path} нет."
+        if path.with_name(".env.txt").is_file():
+            hint += " Рядом лежит .env.txt: переименуйте его в .env."
+        return hint
+    values = dotenv_values(path, interpolate=False)
+    if KEY_NAME not in values:
+        return f"Файл {path} прочитан, но строки {KEY_NAME}=ключ в нём нет."
+    if not (values[KEY_NAME] or "").strip():
+        return (
+            f"Файл {path} прочитан, но после {KEY_NAME}= пусто. Впишите ключ и сохраните файл. "
+            "Если таких строк несколько, действует последняя."
+        )
+    return f"В {path} ключ есть, но его перекрывает пустая переменная окружения {KEY_NAME}."
 
 
 def check() -> None:
@@ -92,6 +114,8 @@ def main(argv: list[str] | None = None) -> int:
             sync(args.days, args.show)
     except ApiError as error:
         print(f"Ошибка: {error}", file=sys.stderr)
+        if not os.environ.get(KEY_NAME, "").strip():
+            print(missing_key_hint(), file=sys.stderr)
         return 1
     return 0
 
@@ -102,7 +126,7 @@ def entry() -> None:
         stream.reconfigure(errors="replace")
     try:
         # Переменные окружения важнее файла: в Docker их задаёт Compose
-        load_dotenv(".env", interpolate=False)
+        load_dotenv(ENV_FILE, interpolate=False)
     except UnicodeDecodeError:
         sys.exit("Ошибка: файл .env не в UTF-8, сохраните его в этой кодировке")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

@@ -371,3 +371,39 @@ def test_old_windows_encoding_does_not_crash(garmin, tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert b"?" in result.stdout
+
+
+def test_key_with_dollar_is_read_as_is(garmin, tmp_path, monkeypatch):
+    # С подстановкой переменных "${HOME}" превратилось бы в путь
+    key = "synthetic-${HOME}-$HOME-key"
+    monkeypatch.setattr(sys.modules[__name__], "KEY", key)
+    (tmp_path / ".env").write_text(f"GARMIN_PERSONAL_API_KEY={key}\n", encoding="utf-8")
+    home = {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    result = run_command(tmp_path, "check", PYTHONIOENCODING="utf-8", **home)
+    assert result.returncode == 0, result.stderr.decode()
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "hint"),
+    [
+        (None, "", ".env нет"),
+        (".env.txt", f"GARMIN_PERSONAL_API_KEY={KEY}\n", "переименуйте"),
+        (".env", "DB_PATH=x.db\n", "строки GARMIN_PERSONAL_API_KEY=ключ в нём нет"),
+        (".env", "GARMIN_PERSONAL_API_KEY=\n", "пусто"),
+        (".env", f"GARMIN_PERSONAL_API_KEY={KEY}\nGARMIN_PERSONAL_API_KEY=\n", "последняя"),
+    ],
+)
+def test_missing_key_is_explained(tmp_path, name, content, hint):
+    if name:
+        (tmp_path / name).write_text(content, encoding="utf-8")
+    result = run_command(tmp_path, "check", PYTHONIOENCODING="utf-8")
+    error = result.stderr.decode()
+    assert result.returncode == 1
+    assert hint in error and KEY not in error
+
+
+def test_empty_variable_over_env_file_is_explained(tmp_path):
+    (tmp_path / ".env").write_text(f"GARMIN_PERSONAL_API_KEY={KEY}\n", encoding="utf-8")
+    result = run_command(tmp_path, "check", PYTHONIOENCODING="utf-8", GARMIN_PERSONAL_API_KEY="")
+    error = result.stderr.decode()
+    assert "перекрывает" in error and KEY not in error
