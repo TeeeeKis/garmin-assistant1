@@ -9,6 +9,7 @@ import argparse
 from datetime import date
 from pathlib import Path
 
+from common.console import use_utf8_output
 from common.db import connect, db_path
 from common.migrate import migrate
 from normalizer.report import report
@@ -23,6 +24,7 @@ def _days(text: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
+    use_utf8_output()
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", type=Path, default=None, help="по умолчанию DB_PATH")
     parser = argparse.ArgumentParser(prog="normalizer", description="Сырые данные -> метрики")

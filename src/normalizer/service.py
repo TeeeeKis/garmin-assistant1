@@ -116,16 +116,26 @@ def _parse_all(conn: sqlite3.Connection, result: Result) -> _Parsed:
 
 
 def _keep_known(conn: sqlite3.Connection, parsed: _Parsed) -> None:
-    """Битый новый ответ не стирает то, что уже было разобрано за этот день."""
-    for endpoint, day in parsed.broken:
+    """Битый новый ответ не стирает то, что уже было разобрано.
+
+    День пробуждения бывает соседним с date_key, поэтому смотрим и соседние дни:
+    откуда взято старое значение, в базе не записано.
+    """
+    for endpoint, key in parsed.broken:
         if endpoint not in DAILY:
             continue
-        old = conn.execute("SELECT * FROM daily_metrics WHERE date = ?", (day,)).fetchone()
-        if old is None:
-            continue
-        for column in DAILY[endpoint][1]:
-            if parsed.days[day][column] is None:
-                parsed.days[day][column] = old[column]
+        rows = conn.execute(
+            "SELECT * FROM daily_metrics"
+            " WHERE date BETWEEN date(:key, '-1 day') AND date(:key, '+1 day')",
+            {"key": key},
+        ).fetchall()
+        for old in rows:
+            for column in DAILY[endpoint][1]:
+                if old[column] is None:
+                    continue
+                values = parsed.days.setdefault(old["date"], dict.fromkeys(METRICS))
+                if values[column] is None:
+                    values[column] = old[column]
 
 
 def _upsert(table: str, key: str, columns: tuple[str, ...], stamp: str = "") -> str:
