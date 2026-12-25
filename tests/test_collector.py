@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -623,6 +624,10 @@ def test_days_saved_too_early_are_requested_again(history, tmp_path, monkeypatch
     assert cli.main(BACKFILL) == 0
     assert {query["calendarDate"][0] for _, path, query in history.requests
             if path == endpoints.DAILY_SUMMARY} == {"2026-04-13", "2026-04-14", "2026-04-15"}
+    # И период просим только за них, а не всё окно
+    assert [query for _, path, query in history.requests if path == endpoints.SLEEP] == [
+        {"startDate": ["2026-04-13"], "endDate": ["2026-04-15"]}
+    ]
 
 
 def test_backfill_skips_one_bad_window(history, dataset, tmp_path):
@@ -670,3 +675,54 @@ def test_only_errors_in_a_row_stop_the_run(garmin, tmp_path):
     }
     assert cli.main(["sync"]) == 1
     assert len(saved(tmp_path, endpoints.DAILY_SUMMARY)) == 2
+
+
+INCOMPLETE = [
+    (endpoints.DAILY_SUMMARY, "{}"),
+    (endpoints.DAILY_SUMMARY, '{"message": "maintenance"}'),
+    (endpoints.DAILY_SUMMARY, '{"calendarDate": null}'),
+    (HRV_PATH, "{}"),
+    (HRV_PATH, '{"message": "maintenance"}'),
+]
+
+
+@pytest.mark.parametrize(("path", "body"), INCOMPLETE)
+def test_incomplete_answer_keeps_known_data(garmin, tmp_path, path, body):
+    assert cli.main(["sync"]) == 0
+    before = everything_saved(tmp_path)
+    garmin.planned_for = {path: [(200, {}, body)]}
+    assert cli.main(["sync"]) == 1
+    assert everything_saved(tmp_path) == before
+    assert [status for _, status, _ in runs(tmp_path)] == ["ok", "error"]
+
+
+@pytest.mark.parametrize(("path", "body"), INCOMPLETE)
+def test_incomplete_answer_is_requested_again(history, dataset, tmp_path, path, body):
+    history.planned_for = {path: [(200, {}, body)]}
+    assert cli.main(BACKFILL) == 1
+    assert everything_saved(tmp_path) != expected(dataset, START, END)
+    assert cli.main(BACKFILL) == 0
+    assert everything_saved(tmp_path) == expected(dataset, START, END)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [(204, {}, ""), (200, {}, '{"hrvSummaries": []}'), (200, {}, '{"hrvSummaries": null}')],
+)
+def test_real_absence_of_hrv_is_not_an_error(garmin, tmp_path, answer):
+    garmin.planned_for = {HRV_PATH: [answer]}
+    assert cli.main(["sync"]) == 0
+    assert set(saved(tmp_path, endpoints.HRV).values()) == {None}
+
+
+def test_summary_of_day_without_watch_is_not_an_error(garmin, tmp_path):
+    empty = {"calendarDate": "2026-03-12", "totalSteps": None, "restingHeartRate": None}
+    garmin.planned_for = {endpoints.DAILY_SUMMARY: [(200, {}, json.dumps(empty))]}
+    assert cli.main(["sync", "--days", "1"]) == 0
+    assert saved(tmp_path, endpoints.DAILY_SUMMARY) == {"2026-03-12": empty}
+
+
+def test_days_are_saved_all_or_nothing(db):
+    with pytest.raises(sqlite3.IntegrityError):
+        sync.save_days(db, endpoints.SLEEP, "сон", {"2026-03-11": None, "не дата": None})
+    assert db.execute("SELECT count(*) FROM raw_payloads").fetchone()[0] == 0

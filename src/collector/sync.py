@@ -61,7 +61,9 @@ def fetch_hrv(api: GarminApi, start: date, end: date) -> dict[str, Any]:
     if body is not None:  # None = ответ 204, данных нет
         if not isinstance(body, dict):
             raise ApiError(f"HRV: {type(body).__name__} вместо объекта")
-        body = body.get("hrvSummaries")
+        if "hrvSummaries" not in body:
+            raise ApiError("HRV: в ответе нет hrvSummaries")
+        body = body["hrvSummaries"]
     return split_by_day("HRV", body, start, end)
 
 
@@ -85,8 +87,9 @@ def fetch_summary(api: GarminApi, day: date) -> dict[str, Any]:
     if body is not None:
         if not isinstance(body, dict):
             raise ApiError(f"сводка дня: {type(body).__name__} вместо объекта")
-        if body.get("calendarDate") not in (None, day.isoformat()):
-            raise ApiError(f"сводка дня: на запрос за {day} пришёл другой день")
+        # Без даты это не сводка, а, например, сообщение об ошибке со статусом 200
+        if body.get("calendarDate") != day.isoformat():
+            raise ApiError(f"сводка дня: в ответе за {day} нет этой даты в calendarDate")
     return {day.isoformat(): body}
 
 
