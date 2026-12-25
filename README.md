@@ -4,7 +4,7 @@
 
 `Garmin Personal API -> collector -> SQLite -> normalizer -> analytics -> bot`
 
-Сейчас готов фундамент: схема базы, подключение, миграции и синтетические данные. Сервисов ещё нет.
+Готов фундамент: схема базы, подключение, миграции и синтетические данные. Сборщик пока умеет проверять ключ и загружать сон.
 
 ## Установка и тесты
 
@@ -20,6 +20,9 @@ pytest
 ## Команды
 
 ```bash
+collector check                             # проверить ключ Garmin
+collector sync                              # забрать последние 3 дня
+collector sync --days 7 --show              # 7 дней и таблица для сверки
 python -m common.migrate                    # создать или обновить базу из DB_PATH
 python -m common.synthetic --seed 42 --out data/synthetic --db data/synthetic/garmin.db
 ```
