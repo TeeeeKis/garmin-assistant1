@@ -1,10 +1,11 @@
-"""Что ответить. Только чтение базы: ни отправки, ни записи в journal."""
+"""Что ответить. Сам модуль ничего не отправляет и не пишет в базу."""
 
 import sqlite3
-from datetime import datetime
+from collections.abc import Callable
+from datetime import date, datetime
 
 from bot import data, texts
-from bot.climb import ClimbError, parse_climb
+from bot.climb import Climb, ClimbError, parse_climb
 
 
 def morning(conn: sqlite3.Connection, now: datetime) -> str:
@@ -15,8 +16,17 @@ def morning(conn: sqlite3.Connection, now: datetime) -> str:
     return texts.report(readiness)
 
 
-def reply(conn: sqlite3.Connection, message: str, now: datetime) -> str:
-    """Ответ на команду. now: местное время Europe/Berlin."""
+def reply(
+    conn: sqlite3.Connection,
+    message: str,
+    now: datetime,
+    save_climb: Callable[[Climb], None] = lambda climb: None,
+    climb_day: date | None = None,
+) -> str:
+    """Ответ на команду. now: местное время Europe/Berlin.
+
+    save_climb получает разобранную запись; по умолчанию она никуда не пишется.
+    """
     first, *rest = message.split(maxsplit=1) or [""]
     arguments = rest[0] if rest else ""
     command = first.partition("@")[0].lower()
@@ -32,7 +42,9 @@ def reply(conn: sqlite3.Connection, message: str, now: datetime) -> str:
         return texts.status(data.load_sync_status(conn), now)
     if command == "/climb":
         try:
-            return texts.climb_saved(parse_climb(arguments), now.date())
+            climb = parse_climb(arguments)
         except ClimbError as error:
             return texts.climb_rejected(str(error))
+        save_climb(climb)
+        return texts.climb_saved(climb, climb_day or now.date())
     return texts.HELP

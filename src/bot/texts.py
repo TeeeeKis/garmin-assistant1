@@ -12,11 +12,14 @@ REASONS = {
     HRV: "HRV ниже нормы",
     RESTING_HR: "пульс покоя выше нормы",
 }
+# В ответе заметка обрезается, чтобы он влез в одно сообщение. В базе она целиком.
+NOTE_LIMIT = 200
 CLIMB_EXAMPLE = "Пример: /climb V5 7 заметка"
 
 NO_NIGHT_DATA = "К 11:00 данных за ночь нет.\nПроверьте, синхронизировались ли часы с Garmin Connect."
 NO_VERDICT = "Вердикта за сегодня ещё нет."
 BROKEN_REASONS = "Не удалось прочитать расчёт за этот день."
+COMMAND_FAILED = "Не удалось выполнить команду. Попробуйте ещё раз."
 HELP = (
     "/today: вердикт и метрики за сегодня\n"
     "/week: последние 7 дней\n"
@@ -56,7 +59,10 @@ def status(sync: SyncStatus, now: datetime) -> str:
 
 def climb_saved(climb: Climb, day: date) -> str:
     text = f"Записал за {day:%d.%m}: {climb.grade}, нагрузка {climb.rpe} из 10."
-    return f"{text}\nЗаметка: {climb.note}" if climb.note else text
+    if not climb.note:
+        return text
+    cut = climb.note[:NOTE_LIMIT] + ("…" if len(climb.note) > NOTE_LIMIT else "")
+    return f"{text}\nЗаметка: {cut}"
 
 
 def climb_rejected(error: str) -> str:
