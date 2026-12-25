@@ -30,4 +30,4 @@ jobs:
           exit 0
       - name: Tests
         shell: powershell
-        run: .venv\Scripts\python -m pytest -q tests/test_collector.py
+        run: .venv\Scripts\python -m pytest -q
