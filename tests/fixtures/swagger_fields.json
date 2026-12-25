@@ -1,0 +1,92 @@
+{
+  "_source": "Garmin Connect Personal API 1.0.0, https://developer.garmin.com/gc-developer-program/personal/swagger-docs/, прочитано 2026-12-25. Только поля, которые использует проект.",
+  "schemas": {
+    "DailySleepDTO": {
+      "calendarDate": "string",
+      "sleepTimeSeconds": "integer:int32",
+      "napTimeSeconds": "integer:int32",
+      "sleepWindowConfirmed": "boolean",
+      "sleepWindowConfirmationType": "string",
+      "sleepStartTimestampGMT": "string:date-time",
+      "sleepEndTimestampGMT": "string:date-time",
+      "sleepStartTimestampLocal": "string:date-time",
+      "sleepEndTimestampLocal": "string:date-time",
+      "deepSleepSeconds": "integer:int32",
+      "lightSleepSeconds": "integer:int32",
+      "remSleepSeconds": "integer:int32",
+      "awakeSleepSeconds": "integer:int32",
+      "unmeasurableSleepSeconds": "integer:int32",
+      "awakeCount": "integer:int32",
+      "sleepScores": "object",
+      "id": "integer:int64",
+      "userProfilePK": "integer:int64"
+    },
+    "SleepScoreItem": {
+      "value": "integer:int32",
+      "qualifierKey": "string"
+    },
+    "HrvDailySummaryDTO": {
+      "hrvSummaries": "array",
+      "userProfilePk": "integer:int64"
+    },
+    "HrvSummaryDTO": {
+      "calendarDate": "string",
+      "weeklyAvg": "integer:int32",
+      "lastNightAvg": "integer:int32",
+      "lastNight5MinHigh": "integer:int32",
+      "baseline": "object",
+      "status": "string:NONE|POOR|LOW|UNBALANCED|BALANCED|INVALID",
+      "createTimeStamp": "string"
+    },
+    "BaselineScoreDTO": {
+      "lowUpper": "integer:int32",
+      "balancedLow": "integer:int32",
+      "balancedUpper": "integer:int32",
+      "markerValue": "number:float"
+    },
+    "UserDailySummaryDto": {
+      "userProfileId": "integer:int64",
+      "calendarDate": "string:date",
+      "totalSteps": "integer:int32",
+      "dailyStepGoal": "integer:int32",
+      "totalDistanceMeters": "integer:int32",
+      "wellnessStartTimeGmt": "string:date-time",
+      "wellnessEndTimeGmt": "string:date-time",
+      "wellnessStartTimeLocal": "string:date-time",
+      "wellnessEndTimeLocal": "string:date-time",
+      "durationInMilliseconds": "integer:int64",
+      "includesWellnessData": "boolean",
+      "includesActivityData": "boolean",
+      "minHeartRate": "integer:int32",
+      "maxHeartRate": "integer:int32",
+      "restingHeartRate": "integer:int32",
+      "lastSevenDaysAvgRestingHeartRate": "integer:int32",
+      "source": "string:GARMIN|FITBIT",
+      "averageStressLevel": "integer:int32",
+      "maxStressLevel": "integer:int32",
+      "bodyBatteryHighestValue": "integer:int32",
+      "bodyBatteryLowestValue": "integer:int32",
+      "bodyBatteryAtWakeTime": "integer:int32"
+    },
+    "SummarizedActivityDTO": {
+      "activityId": "integer:int64",
+      "activityName": "string",
+      "startTimeLocal": "string",
+      "startTimeGMT": "string",
+      "endTimeGMT": "string",
+      "beginTimestamp": "integer:int64",
+      "activityType": "object",
+      "duration": "number:double",
+      "elapsedDuration": "number:double",
+      "averageHR": "number:double",
+      "maxHR": "number:double",
+      "calories": "number:double",
+      "isManualActivity": "boolean"
+    },
+    "ActivityTypeDTO": {
+      "typeId": "integer:int64",
+      "typeKey": "string",
+      "parentTypeId": "integer:int64"
+    }
+  }
+}
