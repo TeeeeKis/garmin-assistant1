@@ -447,6 +447,48 @@ def test_broken_refetch_keeps_night_of_neighbour_day(db, wake_day, neighbour):
     assert [row["date"] for row in metrics(db) if row["sleep_seconds"]] == [DAY]
 
 
+def test_new_value_beats_old_one_next_to_broken_day(db):
+    """Сосед битого дня прислал новый ответ: старое значение его не заменяет."""
+    day = "2026-03-16"
+    first = sleep(calendarDate=day, sleepEndTimestampLocal=f"{day}T07:00:00")
+    put(db, endpoints.SLEEP, day, first)
+    normalize(db)
+    put(db, endpoints.SLEEP, day, {**first, "sleepTimeSeconds": 20000})
+    put(db, endpoints.SLEEP, DAY, "{")
+    normalize(db)
+    assert (day_row(db, day)["sleep_seconds"], day_row(db, day)["sleep_score"]) == (20000, 80)
+
+
+@pytest.mark.parametrize("day", ["2026-03-14", DAY, "2026-03-16"])
+def test_broken_sleep_does_not_hold_other_metrics(db, day):
+    """Битый сон удерживает только сон: HRV и сводка пришли заново и пусты."""
+    put(db, endpoints.SLEEP, day, sleep(sleepEndTimestampLocal=f"{day}T07:00:00"))
+    put(db, endpoints.HRV, day, {"calendarDate": day, "lastNightAvg": 60})
+    put(db, endpoints.DAILY_SUMMARY, day, summary(calendarDate=day))
+    normalize(db)
+    put(db, endpoints.SLEEP, DAY, "{")
+    put(db, endpoints.HRV, day, None)
+    put(db, endpoints.DAILY_SUMMARY, day, None)
+    normalize(db)
+    row = day_row(db, day)
+    assert row["sleep_seconds"] == 27000
+    others = (*parsers.HRV_COLUMNS, *parsers.SUMMARY_COLUMNS)
+    assert [row[name] for name in others] == [None] * len(others)
+
+
+@pytest.mark.parametrize(("day", "kept"), [
+    ("2026-03-13", None), ("2026-03-14", 27000), ("2026-03-16", 27000), ("2026-03-17", None),
+])
+def test_broken_day_holds_only_adjacent_days(db, day, kept):
+    """Сон за день удалён в Garmin. Старое значение держится только рядом с битым днём."""
+    put(db, endpoints.SLEEP, day, sleep(calendarDate=day, sleepEndTimestampLocal=f"{day}T07:00:00"))
+    normalize(db)
+    put(db, endpoints.SLEEP, day, None)
+    put(db, endpoints.SLEEP, DAY, "{")
+    normalize(db)
+    assert day_row(db, day)["sleep_seconds"] == kept
+
+
 @pytest.mark.parametrize("bad", ["52", True, [], {}, 10**30, 1e300])
 def test_wrong_value_becomes_null_and_is_logged(db, bad):
     fields = without(without(summary(), "calendarDate"), "includesWellnessData")
