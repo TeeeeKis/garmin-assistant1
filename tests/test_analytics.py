@@ -1,5 +1,8 @@
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from dataclasses import asdict
 from datetime import date, timedelta
 from decimal import Decimal
@@ -327,3 +330,27 @@ def test_database_without_schema(tmp_path, capsys):
     sqlite3.connect(target).close()
     assert main(["run", "--db", str(target)]) == 1
     assert "common.migrate" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("args", "database", "code", "stream", "text"),
+    [
+        (["explain", "--date", "2026-03-17"], "db_file", 0, "stdout", "Вердикт: rest"),
+        (["run"], "db_file", 0, "stdout", "посчитано дней"),
+        (["run"], "missing", 1, "stderr", "базы нет"),
+        (["--help"], None, 0, "stdout", "Норма и вердикт дня"),
+        (["explain", "--date", "вчера"], None, 2, "stderr", "нужна дата YYYY-MM-DD"),
+    ],
+)
+def test_output_with_windows_encoding(db_file, tmp_path, args, database, code, stream, text):
+    """Вывод в файл или канал на Windows идёт в cp1252, где кириллицы нет."""
+    if database:
+        args = [*args, "--db", db_file if database == "db_file" else str(tmp_path / "missing.db")]
+    result = subprocess.run(
+        [sys.executable, "-m", "analytics", *args],
+        capture_output=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"},
+    )
+    assert result.returncode == code, result.stderr
+    assert text in getattr(result, stream)
