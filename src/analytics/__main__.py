@@ -16,6 +16,7 @@ from analytics.algorithm import evaluate
 from analytics.config import ALGO_VERSION
 from analytics.explain import explain
 from analytics.service import load_metrics, run
+from common.console import use_utf8_output
 from common.db import connect, db_path
 
 
@@ -45,6 +46,7 @@ def _explain(conn: sqlite3.Connection, day: date) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    use_utf8_output()
     parser = argparse.ArgumentParser(prog="analytics", description="Норма и вердикт дня")
     commands = parser.add_subparsers(dest="command", required=True)
     for name, needs_date, text in (
