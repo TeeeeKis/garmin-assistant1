@@ -13,6 +13,9 @@ dependencies = ["tzdata"]
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
+[project.scripts]
+normalizer = "normalizer.__main__:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

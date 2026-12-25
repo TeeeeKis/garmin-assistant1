@@ -62,7 +62,6 @@ class _Parsed:
     days: dict[str, Json] = field(default_factory=dict)
     activities: dict[int, Json] = field(default_factory=dict)
     broken: list[tuple[str, str]] = field(default_factory=list)
-    activity_days: list[str] = field(default_factory=list)
 
 
 def _reject_constant(name: str) -> None:
@@ -92,7 +91,6 @@ def _parse_all(conn: sqlite3.Connection, result: Result) -> _Parsed:
             payload = json.loads(text, parse_constant=_reject_constant)
             if endpoint == endpoints.ACTIVITIES:
                 found = parsers.parse_activities(payload, warn) if payload is not None else []
-                parsed.activity_days.append(day)
                 parsed.activities.update({row["id"]: row for row in found})
                 continue
             if payload is None:  # запрос был, данных за день нет
@@ -148,13 +146,24 @@ def _write(conn: sqlite3.Connection, parsed: _Parsed) -> None:
         _upsert("daily_metrics", "date", METRICS, "updated_at"),
         [{"date": day, **values, "updated_at": now} for day, values in parsed.days.items()],
     )
-    # Тренировку удалили или перенесли в Garmin: в новом ответе за день её уже нет.
-    for day in parsed.activity_days:
-        stored = conn.execute(
-            "SELECT id FROM activities WHERE substr(start_local, 1, 10) = ?", (day,)
-        ).fetchall()
-        gone = [(row["id"],) for row in stored if row["id"] not in parsed.activities]
-        conn.executemany("DELETE FROM activities WHERE id = ?", gone)
+    # Строка, которой в сырых данных больше нет: ночь перешла на другой день,
+    # тренировку удалили. Без этого run расходился бы с rebuild.
+    old_days = conn.execute("SELECT date FROM daily_metrics").fetchall()
+    conn.executemany(
+        "DELETE FROM daily_metrics WHERE date = ?",
+        [(row["date"],) for row in old_days if row["date"] not in parsed.days],
+    )
+    # Тренировки дня с битым ответом оставляем: проверить их нечем.
+    unknown = {day for endpoint, day in parsed.broken if endpoint == endpoints.ACTIVITIES}
+    old_activities = conn.execute("SELECT id, start_local FROM activities").fetchall()
+    conn.executemany(
+        "DELETE FROM activities WHERE id = ?",
+        [
+            (row["id"],)
+            for row in old_activities
+            if row["id"] not in parsed.activities and row["start_local"][:10] not in unknown
+        ],
+    )
     conn.executemany(
         _upsert("activities", "id", ACTIVITY_COLUMNS), list(parsed.activities.values())
     )

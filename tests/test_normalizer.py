@@ -1,4 +1,8 @@
 import json
+import os
+import subprocess
+import sysconfig
+from pathlib import Path
 
 import pytest
 
@@ -135,6 +139,20 @@ def test_rebuild_removes_rows_without_raw_data(raw_db, dataset):
     assert activities(raw_db) == dataset.activities
 
 
+def test_rebuild_starts_from_scratch(raw_db, dataset, monkeypatch):
+    """В отличие от run: строки новые, а битый день не держится за старые значения."""
+    normalize(raw_db)
+    for endpoint in endpoints.ALL:
+        put(raw_db, endpoint, "2026-03-17", "{")
+    monkeypatch.setattr(service, "utc_now_iso", lambda: "2030-01-01T00:00:00Z")
+    normalize(raw_db, rebuild=True)
+    stamps = {row["updated_at"] for row in raw_db.execute("SELECT updated_at FROM daily_metrics")}
+    assert stamps == {"2030-01-01T00:00:00Z"}
+    assert all(day_row(raw_db, "2026-03-17")[name] is None for name in METRICS)
+    kept = [row for row in dataset.activities if row["start_local"][:10] != "2026-03-17"]
+    assert activities(raw_db) == kept
+
+
 def test_second_run_does_not_touch_rows(raw_db, dataset, monkeypatch):
     load_metrics(raw_db, dataset)
     before = [tuple(row) for row in raw_db.execute("SELECT * FROM daily_metrics ORDER BY date")]
@@ -158,6 +176,26 @@ def test_activity_deleted_in_garmin_disappears(db):
     put(db, endpoints.ACTIVITIES, DAY, [activity(activityId=2)])
     normalize(db)
     assert [row["id"] for row in activities(db)] == [2]
+
+
+@pytest.mark.parametrize("neighbour", [False, True], ids=["alone", "with-summary"])
+def test_run_equals_rebuild_after_corrected_answers(db, neighbour):
+    """Ночь и тренировка сменили день: старое место должно опустеть."""
+    if neighbour:
+        put(db, endpoints.DAILY_SUMMARY, "2026-03-16", summary(calendarDate="2026-03-16"))
+    put(db, endpoints.SLEEP, DAY, sleep(sleepEndTimestampLocal="2026-03-16T07:00:00"))
+    put(db, endpoints.ACTIVITIES, DAY, [activity(startTimeLocal="2026-03-16 09:00:00")])
+    normalize(db)
+    assert day_row(db, "2026-03-16")["sleep_seconds"] == 27000
+
+    put(db, endpoints.SLEEP, DAY, sleep())
+    put(db, endpoints.ACTIVITIES, DAY, [activity(activityId=2)])
+    normalize(db)
+    after_run = metrics(db), activities(db)
+    normalize(db, rebuild=True)
+    assert after_run == (metrics(db), activities(db))
+    assert [row["date"] for row in after_run[0] if row["sleep_seconds"]] == [DAY]
+    assert [row["id"] for row in after_run[1]] == [2]
 
 
 def test_failure_rolls_back_and_is_logged(raw_db, dataset, monkeypatch):
@@ -208,6 +246,26 @@ def test_night_belongs_to_wake_day(local, gmt, wake_day):
     )
     day, values = parsers.parse_sleep(payload, "2026-01-01", lambda message: None)
     assert (day, values["sleep_seconds"]) == (wake_day, 27000)
+
+
+STUB_TIMES = [0, -1, 0.0, "0", "-1", "1970-01-01T00:00:00Z", "0001-01-01T00:00:00"]
+
+
+@pytest.mark.parametrize("stub", STUB_TIMES)
+def test_stub_time_is_not_a_day(db, stub):
+    """Заглушка в Local: день из GMT. Заглушка в обоих: из calendarDate."""
+    ignore = lambda message: None  # noqa: E731
+    from_gmt = sleep(calendarDate="2026-01-01", sleepEndTimestampLocal=stub)
+    assert parsers.parse_sleep(from_gmt, "2026-01-01", ignore)[0] == DAY
+    from_calendar = sleep(sleepEndTimestampLocal=stub, sleepEndTimestampGMT=stub)
+    assert parsers.parse_sleep(from_calendar, "2026-01-01", ignore)[0] == DAY
+    rows = parsers.parse_activities([activity(startTimeLocal=stub)], ignore)
+    assert rows[0]["start_local"] == "2026-03-15 18:00:00"
+
+    put(db, endpoints.SLEEP, DAY, sleep(sleepEndTimestampLocal=stub))
+    normalize(db)
+    assert [row["date"] for row in metrics(db)] == [DAY]
+    assert day_row(db)["sleep_seconds"] == 27000
 
 
 def test_night_without_timestamps_uses_calendar_date():
@@ -273,15 +331,24 @@ def test_night_and_activity_stubs_become_null(db):
     assert (activities(db)[0]["avg_hr"], activities(db)[0]["max_hr"]) == (None, None)
 
 
-def test_zero_steps_is_real_only_when_watch_uploaded_data(db):
-    put(db, endpoints.DAILY_SUMMARY, DAY, summary(totalSteps=0))
+@pytest.mark.parametrize(
+    ("field", "column"),
+    [
+        ("totalSteps", "steps"),
+        ("averageStressLevel", "stress_avg"),
+        ("bodyBatteryHighestValue", "body_battery_max"),
+        ("bodyBatteryLowestValue", "body_battery_min"),
+    ],
+)
+def test_zero_is_real_only_when_watch_uploaded_data(db, field, column):
+    put(db, endpoints.DAILY_SUMMARY, DAY, summary(**{field: 0}))
     put(
         db, endpoints.DAILY_SUMMARY, "2026-03-16",
-        summary(calendarDate="2026-03-16", totalSteps=0, includesWellnessData=False),
+        summary(**{"calendarDate": "2026-03-16", field: 0, "includesWellnessData": False}),
     )
     normalize(db)
-    assert day_row(db)["steps"] == 0
-    assert day_row(db, "2026-03-16")["steps"] is None
+    assert day_row(db)[column] == 0
+    assert day_row(db, "2026-03-16")[column] is None
 
 
 # --- Неожиданные ответы --------------------------------------------------
@@ -424,6 +491,16 @@ def test_commands(raw_db, dataset, tmp_path, capsys):
     output = capsys.readouterr().out
     assert f"rebuild: дней 60, тренировок {len(dataset.activities)}\n" in output
     assert "Период 2026-04-09..2026-04-15" in output
+    assert metrics(raw_db) == expected(dataset)
+
+
+def test_normalizer_command_is_installed(raw_db, dataset, tmp_path):
+    script = Path(sysconfig.get_path("scripts")) / "normalizer"
+    done = subprocess.run(
+        [script, "rebuild", "--db", tmp_path / "test.db"],
+        capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"},
+    )
+    assert done.returncode == 0, done.stderr
     assert metrics(raw_db) == expected(dataset)
 
 

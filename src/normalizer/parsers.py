@@ -33,17 +33,22 @@ class PayloadError(ValueError):
 
 
 def _parse_time(value: Any) -> datetime | None:
-    """ISO-строка или миллисекунды (числом либо строкой из цифр). None = не время."""
+    """ISO-строка или миллисекунды (числом либо строкой из цифр). None = не время.
+
+    1970 год и раньше: заглушка (0, -1, 0001-01-01), а не время.
+    """
     if isinstance(value, str) and value.isascii() and value.isdigit():
         value = int(value)
     try:
         if isinstance(value, str):
-            return datetime.fromisoformat(value)
-        if isinstance(value, int | float) and not isinstance(value, bool):
-            return EPOCH + timedelta(milliseconds=value)
+            parsed = datetime.fromisoformat(value)
+        elif isinstance(value, int | float) and not isinstance(value, bool):
+            parsed = EPOCH + timedelta(milliseconds=value)
+        else:
+            return None
     except (ValueError, OverflowError):
-        pass
-    return None
+        return None
+    return parsed if parsed.year > EPOCH.year else None
 
 
 def wall_clock(local: Any, gmt: Any) -> datetime | None:
