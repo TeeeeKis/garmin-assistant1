@@ -407,3 +407,11 @@ def test_empty_variable_over_env_file_is_explained(tmp_path):
     result = run_command(tmp_path, "check", PYTHONIOENCODING="utf-8", GARMIN_PERSONAL_API_KEY="")
     error = result.stderr.decode()
     assert "перекрывает" in error and KEY not in error
+
+
+def test_own_exe_path_in_arguments_is_ignored(tmp_path):
+    path = r"C:\Users\Some User\garmin-assistant1\.venv\Scripts\collector.exe"
+    result = run_command(tmp_path, path, "check", PYTHONIOENCODING="utf-8")
+    error = result.stderr.decode()
+    assert "invalid choice" not in error
+    assert "GARMIN_PERSONAL_API_KEY не задан" in error

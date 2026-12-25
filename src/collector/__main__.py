@@ -13,7 +13,7 @@ import os
 import sqlite3
 import sys
 from datetime import date, timedelta
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -98,6 +98,16 @@ def show_sleep(conn: sqlite3.Connection, start: date, end: date) -> None:
         )
 
 
+def drop_own_path(argv: list[str]) -> list[str]:
+    """Убрать путь к collector.exe, если он попал в аргументы.
+
+    Так было один раз на Windows. Причина не найдена, на чистой Windows не повторяется.
+    """
+    if argv and PureWindowsPath(argv[0]).name.lower() == "collector.exe":
+        return argv[1:]
+    return argv
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="collector", description="Сборщик данных Garmin")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -130,7 +140,7 @@ def entry() -> None:
     except UnicodeDecodeError:
         sys.exit("Ошибка: файл .env не в UTF-8, сохраните его в этой кодировке")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    sys.exit(main())
+    sys.exit(main(drop_own_path(sys.argv[1:])))
 
 
 if __name__ == "__main__":
