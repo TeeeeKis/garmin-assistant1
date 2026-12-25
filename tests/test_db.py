@@ -1,10 +1,11 @@
+import shutil
 import sqlite3
 import threading
 
 import pytest
 
 from common.db import connect, transaction
-from common.migrate import migrate
+from common.migrate import migrate, migrations_dir
 
 CONTRACT = {
     "raw_payloads": ["endpoint", "date_key", "payload_json", "fetched_at"],
@@ -16,6 +17,9 @@ CONTRACT = {
     "journal": ["id", "date", "climb_grade", "rpe", "note", "created_at"],
     "readiness": ["date", "verdict", "reasons_json", "algo_version", "computed_at"],
     "sync_log": ["id", "service", "started_at", "finished_at", "status", "error"],
+    # Миграция 0002
+    "bot_messages": ["date", "kind", "status", "claimed_at", "sent_at"],
+    "bot_updates": ["update_id", "processed_at"],
 }
 NOW = "2026-03-01T06:00:00Z"
 
@@ -48,7 +52,7 @@ def test_primary_keys(db):
 def test_migrate_twice_keeps_schema_and_data(tmp_path):
     path = tmp_path / "twice.db"
     conn = connect(path)
-    assert migrate(conn) == [1]
+    assert migrate(conn) == [1, 2]
     conn.execute("INSERT INTO daily_metrics (date, updated_at) VALUES ('2026-03-01', ?)", (NOW,))
     before = [tuple(row) for row in schema(conn)]
     conn.close()
@@ -77,7 +81,9 @@ def test_parallel_migrate(tmp_path):
     for thread in threads:
         thread.join()
     assert errors == []
-    assert sorted(results) == [[], [], [], [], [], [1]]
+    # Миграции могут достаться разным потокам, но каждая применяется ровно один раз.
+    assert len(results) == 6
+    assert sorted(number for applied in results for number in applied) == [1, 2]
 
 
 def test_connect_waits_while_new_database_is_locked(tmp_path):
@@ -162,6 +168,62 @@ def test_unknown_verdict_and_status_are_rejected(db):
         db.execute(
             "INSERT INTO sync_log (service, started_at, status) VALUES ('bot', ?, 'fine')", (NOW,)
         )
+
+
+def test_upgrade_from_first_version_keeps_data(tmp_path):
+    folder = tmp_path / "migrations"
+    folder.mkdir()
+    shutil.copy(migrations_dir() / "0001_init.sql", folder)
+    conn = connect(tmp_path / "old.db")
+    assert migrate(conn, folder) == [1]
+    conn.execute("INSERT INTO journal (date, rpe, created_at) VALUES ('2026-03-01', 7, ?)", (NOW,))
+    assert migrate(conn) == [2]
+    assert conn.execute("SELECT rpe FROM journal").fetchone()[0] == 7
+    conn.close()
+
+
+def add_message(
+    db, day="2026-03-01", kind="report", status="sending", claimed_at=NOW, sent_at=None
+):
+    db.execute(
+        "INSERT INTO bot_messages VALUES (?, ?, ?, ?, ?)", (day, kind, status, claimed_at, sent_at)
+    )
+
+
+def test_bot_message_is_claimed_once_per_day_and_kind(db):
+    add_message(db)
+    add_message(db, kind="no_data")
+    add_message(db, day="2026-03-02")
+    later = "2026-03-01T09:30:00Z"  # перезапуск занимает строку уже в другое время
+    with pytest.raises(sqlite3.IntegrityError):
+        add_message(db, claimed_at=later)
+    with pytest.raises(sqlite3.IntegrityError):
+        add_message(db, status="sent", claimed_at=later, sent_at=later)
+    db.execute("UPDATE bot_messages SET status = 'sent', sent_at = ? WHERE kind = 'report'", (NOW,))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"kind": "other"}, {"status": "failed"}, {"day": "2026-02-30"},
+        {"status": "sent"}, {"sent_at": NOW}, {"status": "sent", "sent_at": "вчера"},
+    ],
+)
+def test_bad_bot_messages_are_rejected(db, fields):
+    with pytest.raises(sqlite3.IntegrityError):
+        add_message(db, **fields)
+
+
+def test_repeated_update_rolls_back_journal(db):
+    def climb():
+        with transaction(db):
+            add_climb(db, 7)
+            db.execute("INSERT INTO bot_updates VALUES (1001, ?)", (NOW,))
+
+    climb()
+    with pytest.raises(sqlite3.IntegrityError):
+        climb()
+    assert db.execute("SELECT count(*) FROM journal").fetchone()[0] == 1
 
 
 def add_climb(db, rpe):
