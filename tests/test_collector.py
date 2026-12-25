@@ -18,8 +18,8 @@ import pytest
 
 from collector import __main__ as cli
 from collector import sync
-from collector.api import ApiError, GarminApi
-from collector.sync import backfill, split_by_day
+from collector.api import GarminApi
+from collector.sync import backfill
 from common import endpoints
 from common.db import connect
 from common.synthetic import END, MISSING_NIGHTS, START, api_response
@@ -309,10 +309,62 @@ def test_unexpected_body_saves_nothing(garmin, tmp_path, body):
     assert garmin.pauses == []
 
 
-def test_two_records_for_one_day_are_not_guessed():
-    item = {"calendarDate": "2026-03-12"}
-    with pytest.raises(ApiError, match="две записи"):
-        split_by_day("сон", [item, item], TODAY, TODAY)
+def nights(dataset, first, last):
+    return api_response(dataset, endpoints.SLEEP, first, last)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"calendarDate": None, "sleepTimeSeconds": None, "id": None},
+        {"sleepScores": {}},
+        {"calendarDate": "2026-03-13", "sleepTimeSeconds": 60},
+        {"calendarDate": "2026-03-05", "sleepTimeSeconds": 60},
+    ],
+)
+def test_empty_or_foreign_record_does_not_lose_nights(garmin, dataset, tmp_path, extra):
+    # Так может выглядеть новый день сразу после полуночи
+    start = date(2026, 3, 6)
+    known = nights(dataset, start, TODAY - timedelta(days=1))
+    garmin.planned = [(200, {}, json.dumps([extra, *known]))]
+    assert cli.main(["sync", "--days", "7"]) == 0
+    assert saved(tmp_path) == {
+        **{day: item for (path, day), item in expected(dataset, start, TODAY).items()
+           if path == endpoints.SLEEP},
+        "2026-03-12": None,
+    }
+    assert runs(tmp_path) == [("collector", "ok", None)]
+
+
+@pytest.mark.parametrize("day", [None, 1773273600000, "12.03.2026", "2026-W11-4"])
+def test_night_without_date_is_an_error_but_others_are_saved(
+    garmin, dataset, tmp_path, caplog, day
+):
+    known = nights(dataset, date(2026, 3, 6), TODAY - timedelta(days=1))
+    lost = {"calendarDate": day, "sleepTimeSeconds": 98765, "note": "PRIVATE"}
+    garmin.planned = [(200, {}, json.dumps([*known, lost]))]
+    assert cli.main(["sync", "--days", "7"]) == 1
+    # Дней без записи в базе нет: они не выданы за дни без данных
+    assert saved(tmp_path) == {item["calendarDate"]: item for item in known}
+    error = runs(tmp_path)[0][2]
+    assert "запись без даты" in error and "note, sleepTimeSeconds" in error
+    assert "98765" not in error + caplog.text and "PRIVATE" not in error + caplog.text
+
+
+def test_two_records_for_one_day_are_not_guessed(garmin, dataset, tmp_path):
+    known = nights(dataset, date(2026, 3, 6), TODAY)
+    garmin.planned = [(200, {}, json.dumps([*known, known[-1]]))]
+    assert cli.main(["sync", "--days", "7"]) == 1
+    assert "2026-03-12" not in saved(tmp_path) and len(saved(tmp_path)) == 6
+    assert runs(tmp_path)[0][2] == "сон: две записи за 2026-03-12"
+
+
+def test_lost_night_keeps_saved_data(garmin, dataset, tmp_path):
+    assert cli.main(["sync"]) == 0
+    before = everything_saved(tmp_path)
+    garmin.planned = [(200, {}, '[{"sleepTimeSeconds": 60}]')]
+    assert cli.main(["sync"]) == 1
+    assert everything_saved(tmp_path) == before
 
 
 def test_interrupted_run_is_closed_in_log(garmin, tmp_path, monkeypatch):
