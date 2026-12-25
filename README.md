@@ -69,6 +69,7 @@ docker compose exec pipeline ops pipeline --once
 docker compose build
 docker compose run --rm -T guard sh -c 'cat > /backups/import.db' < garmin-2026-12-26.db
 docker compose run --rm guard ops restore /backups/import.db --to /data/garmin.db
+docker compose run --rm guard rm /backups/import.db
 rm garmin-2026-12-26.db
 ```
 

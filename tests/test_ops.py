@@ -116,11 +116,13 @@ def test_child_keeps_lock_after_parent_is_gone(path):
 @needs_flock
 def test_real_step_gives_exit_code_and_stops(path, monkeypatch, tmp_path):
     (tmp_path / "fails.py").write_text("raise SystemExit(3)")
+    (tmp_path / "has_lock.py").write_text("import os, sys; os.fstat(int(sys.argv[1]))")
     (tmp_path / "hangs.py").write_text("import time; time.sleep(60)")
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     chain = Pipeline(timedelta(hours=1))
     with chain_lock() as lock:
         assert chain._run_process(["fails"], lock) == 3
+        assert chain._run_process(["has_lock", str(lock)], lock) == 0
         monkeypatch.setattr(pipeline, "STEP_TIMEOUT_S", 0)
         assert chain._run_process(["hangs"], lock) == 130
 
