@@ -36,7 +36,10 @@ class Telegram:
         params = {"timeout": timeout, "allowed_updates": ["message"]}
         if offset is not None:
             params["offset"] = offset
-        return self._call("getUpdates", params, timeout + NETWORK_TIMEOUT_S)
+        updates = self._call("getUpdates", params, timeout + NETWORK_TIMEOUT_S)
+        if not isinstance(updates, list) or not all(map(_is_update, updates)):
+            raise TelegramError("getUpdates: непонятный ответ")
+        return updates
 
     def send(self, chat_id: int, text: str) -> None:
         self._call("sendMessage", {"chat_id": chat_id, "text": text}, NETWORK_TIMEOUT_S)
@@ -57,9 +60,13 @@ class Telegram:
             raise NotDelivered(f"{method}: нет связи ({type(error.reason).__name__})") from None
         except (OSError, http.client.HTTPException, ValueError) as error:
             raise TelegramError(f"{method}: ответ не получен ({type(error).__name__})") from None
-        if not isinstance(body, dict) or body.get("ok") is not True:
+        if not isinstance(body, dict) or body.get("ok") is not True or "result" not in body:
             raise TelegramError(f"{method}: непонятный ответ")
         return body["result"]
+
+
+def _is_update(item) -> bool:
+    return isinstance(item, dict) and isinstance(item.get("update_id"), int)
 
 
 def _http_error(method: str, error: urllib.error.HTTPError) -> TelegramError:

@@ -8,13 +8,16 @@ version = "0.1.0"
 description = "Личный сервис: Garmin -> SQLite -> аналитика -> Telegram"
 requires-python = ">=3.12"
 # tzdata нужна там, где в системе нет базы часовых поясов (Windows, slim-образы).
-dependencies = ["tzdata"]
+dependencies = [
+    "tzdata",
+    "python-dotenv>=1.2.4",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
 [project.scripts]
-bot = "bot.__main__:main"
+bot = "bot.__main__:entry"
 
 [tool.setuptools.packages.find]
 where = ["src"]

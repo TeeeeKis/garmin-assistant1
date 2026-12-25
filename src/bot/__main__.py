@@ -6,7 +6,8 @@
 
 preview печатает текст в терминал: ничего не отправляет и не пишет в базу.
 
-run берёт TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID и DB_PATH из окружения.
+TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID и DB_PATH берутся из окружения или из файла .env
+в текущей папке. Окружение важнее файла.
 """
 
 import argparse
@@ -18,6 +19,8 @@ import sqlite3
 import sys
 from datetime import date, datetime, time
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 from bot import replies
 from bot.data import ReasonsError
@@ -101,5 +104,17 @@ def main(argv: list[str] | None = None) -> None:
     print(preview(args.db or db_path(), args.date or local_today(), args.command))
 
 
-if __name__ == "__main__":
+def entry() -> None:
+    # Windows при выводе в файл берёт старую кодировку. Без кириллицы в ней print упал бы
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")
+    try:
+        # Переменные окружения важнее файла: в Docker их задаёт Compose
+        load_dotenv(".env", interpolate=False)
+    except UnicodeDecodeError:
+        sys.exit("Ошибка: файл .env не в UTF-8, сохраните его в этой кодировке")
     main()
+
+
+if __name__ == "__main__":
+    entry()

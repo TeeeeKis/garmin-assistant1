@@ -37,6 +37,7 @@ class FakeTelegram(ThreadingHTTPServer):
         self.sent = []  # что дошло до пользователя
         self.attempts = 0
         self.failures = []  # очередь сбоев для sendMessage
+        self.odd_answers = []  # очередь странных ответов на getUpdates
         self.url = f"http://127.0.0.1:{self.server_port}"
 
 
@@ -58,6 +59,9 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(401, {"ok": False, "error_code": 401, "description": "Unauthorized"})
         elif method == "getUpdates":
             assert params["allowed_updates"] == ["message"]
+            if self.server.odd_answers:
+                self.answer(200, self.server.odd_answers.pop(0))
+                return
             offset = params.get("offset", 0)
             found = [u for u in self.server.updates if u["update_id"] >= offset]
             if not found and params["timeout"]:
@@ -82,7 +86,8 @@ TOO_MANY = (429, {"ok": False, "error_code": 429, "parameters": {"retry_after": 
 
 
 @pytest.fixture
-def fake():
+def fake(monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     server = FakeTelegram()
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     yield server
@@ -326,6 +331,29 @@ def test_database_error_is_told_and_bot_keeps_working(db, bot, fake):
     assert [row["update_id"] for row in rows(db, "bot_updates")] == [2]
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [{"ok": True}, {"ok": True, "result": None}, {"ok": True, "result": [{}]}, [], {}],
+)
+def test_odd_answer_is_logged_and_polling_goes_on(db, bot, fake, caplog, answer):
+    fake.odd_answers = [answer]
+    fake.updates = [message(1, "/status")]
+    service = bot()
+    service.step()
+    assert service.pauses == [2] and fake.sent == []
+    assert "getUpdates: непонятный ответ" in caplog.text
+    service.step()
+    assert len(fake.sent) == 1
+
+
+def test_report_answer_without_result_is_not_repeated(db, bot, fake):
+    add_readiness(db, "go")
+    fake.failures = [(200, {"ok": True})]
+    bot().step()
+    bot().step()
+    assert fake.attempts == 1
+
+
 # Токен
 
 
@@ -378,25 +406,35 @@ def test_wrong_token_stops_the_bot(db, fake):
 
 # Процесс целиком
 
+# В Windows нет мягкого SIGTERM: send_signal(SIGTERM) сразу убивает процесс.
+WINDOWS = os.name == "nt"
 
-def test_process_runs_stops_on_sigterm_and_hides_token(tmp_path, fake):
-    """bot run отдельным процессом: команда, остановка, перезапуск, чистый лог."""
-    fake.updates = [message(1, "/climb V5 7 процесс")]
+
+def start_process(folder, fake, *args, **env):
     # Адрес API в самом боте не настраивается, поэтому подменяем его при запуске.
     code = (
-        "import bot.telegram as t; from bot.__main__ import main;"
-        f"t.Telegram.__init__.__defaults__ = ({fake.url!r},); main(['run'])"
+        "import sys, bot.telegram as t; from bot.__main__ import entry;"
+        f"t.Telegram.__init__.__defaults__ = ({fake.url!r},); sys.argv = ['bot', *{args!r}]; entry()"
     )
-    env = {
-        **os.environ, "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": str(OWNER),
-        "DB_PATH": str(tmp_path / "run.db"),
-    }
+    names = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "DB_PATH")
+    clean = {name: value for name, value in os.environ.items() if name not in names}
+    return subprocess.Popen(
+        [sys.executable, "-c", code], cwd=folder, encoding="utf-8",
+        env={**clean, "PYTHONIOENCODING": "utf-8", **env},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+
+
+def test_process_restarts_and_hides_token(tmp_path, fake):
+    """bot run отдельным процессом: .env, команда, остановка, перезапуск, чистый лог."""
+    fake.updates = [message(1, "/climb V5 7 процесс")]
+    (tmp_path / ".env").write_text(
+        f"TELEGRAM_BOT_TOKEN={TOKEN}\r\nTELEGRAM_CHAT_ID={OWNER}\r\nDB_PATH=run.db\r\n",
+        encoding="utf-8-sig", newline="",  # так файл сохраняет Блокнот
+    )
     logs = ""
     for _ in range(2):
-        process = subprocess.Popen(
-            [sys.executable, "-c", code], env=env, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        )
+        process = start_process(tmp_path, fake, "run")
         try:
             deadline = time.monotonic() + 20
             while not fake.sent and time.monotonic() < deadline:
@@ -406,8 +444,31 @@ def test_process_runs_stops_on_sigterm_and_hides_token(tmp_path, fake):
             logs += process.communicate(timeout=10)[0]
         finally:
             process.kill()
-        assert process.returncode == 0, logs
+        assert WINDOWS or process.returncode == 0, logs
+    assert (tmp_path / "run.db").is_file()
     answers = [text for _, text in fake.sent if text.startswith("Записал")]
     assert len(answers) == 1
-    assert "бот запущен" in logs and "бот остановлен" in logs
+    assert logs.count("бот запущен") == 2
+    assert WINDOWS or logs.count("бот остановлен") == 2
     assert TOKEN not in logs and "процесс" not in logs
+
+
+def test_environment_wins_over_env_file(tmp_path, fake):
+    (tmp_path / ".env").write_text(
+        f"TELEGRAM_BOT_TOKEN={TOKEN}\nTELEGRAM_CHAT_ID={OWNER}\n", encoding="utf-8"
+    )
+    process = start_process(tmp_path, fake, "run", TELEGRAM_CHAT_ID="не число")
+    output = process.communicate(timeout=20)[0]
+    assert process.returncode == 1 and "TELEGRAM_CHAT_ID" in output
+    assert TOKEN not in output
+
+
+def test_env_file_is_not_interpolated_and_other_encoding_is_explained(tmp_path, fake):
+    (tmp_path / ".env").write_text(
+        f"TELEGRAM_BOT_TOKEN={TOKEN}${{HOME}}\n", encoding="utf-8"
+    )
+    output = start_process(tmp_path, fake, "run").communicate(timeout=20)[0]
+    assert "TELEGRAM_BOT_TOKEN не задан или записан с ошибкой" in output
+    (tmp_path / ".env").write_text(f"TELEGRAM_BOT_TOKEN={TOKEN}\n", encoding="utf-16")
+    output = start_process(tmp_path, fake, "run").communicate(timeout=20)[0]
+    assert "не в UTF-8" in output and TOKEN not in output and "Traceback" not in output
