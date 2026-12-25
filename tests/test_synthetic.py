@@ -32,7 +32,9 @@ def metric(data, day):
 
 def run_cli(*args):
     return subprocess.run(
-        [sys.executable, "-m", "common.synthetic", *map(str, args)], capture_output=True, text=True
+        [sys.executable, "-m", "common.synthetic", *map(str, args)],
+        capture_output=True,
+        encoding="utf-8",
     )
 
 
