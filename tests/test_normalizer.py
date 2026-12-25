@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 import sysconfig
 from pathlib import Path
 
@@ -425,6 +426,27 @@ def test_broken_refetch_keeps_known_values(raw_db, dataset, endpoint):
     assert activities(raw_db) == dataset.activities
 
 
+@pytest.mark.parametrize("wake_day", ["2026-03-14", "2026-03-16"])
+@pytest.mark.parametrize("neighbour", [False, True], ids=["alone", "with-summary"])
+def test_broken_refetch_keeps_night_of_neighbour_day(db, wake_day, neighbour):
+    """Ответ лежит под 15-м, пробуждение на соседний день, затем ответ стал битым."""
+    if neighbour:
+        put(db, endpoints.DAILY_SUMMARY, wake_day, summary(calendarDate=wake_day))
+        put(db, endpoints.SLEEP, wake_day, None)
+    put(db, endpoints.SLEEP, DAY, sleep(sleepEndTimestampLocal=f"{wake_day}T07:00:00"))
+    normalize(db)
+    before = metrics(db)
+    assert day_row(db, wake_day)["sleep_seconds"] == 27000
+    put(db, endpoints.SLEEP, DAY, "{")
+    normalize(db)
+    normalize(db)
+    assert metrics(db) == before
+
+    put(db, endpoints.SLEEP, DAY, sleep())
+    normalize(db)
+    assert [row["date"] for row in metrics(db) if row["sleep_seconds"]] == [DAY]
+
+
 @pytest.mark.parametrize("bad", ["52", True, [], {}, 10**30, 1e300])
 def test_wrong_value_becomes_null_and_is_logged(db, bad):
     fields = without(without(summary(), "calendarDate"), "includesWellnessData")
@@ -502,6 +524,22 @@ def test_normalizer_command_is_installed(raw_db, dataset, tmp_path):
     )
     assert done.returncode == 0, done.stderr
     assert metrics(raw_db) == expected(dataset)
+
+
+@pytest.mark.parametrize(
+    "arguments", [["run"], ["rebuild"], ["report", "--days", "7"], ["report", "--help"]]
+)
+def test_cyrillic_output_with_windows_encoding(raw_db, tmp_path, arguments):
+    """Вывод в файл или канал на Windows идёт в cp1252, где кириллицы нет."""
+    put(raw_db, endpoints.SLEEP, "2026-04-15", "{")
+    normalize(raw_db)
+    done = subprocess.run(
+        [sys.executable, "-m", "normalizer", *arguments, "--db", tmp_path / "test.db"],
+        capture_output=True, encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"},
+    )
+    assert done.returncode == 0, done.stderr
+    assert "дней" in done.stdout or "пропуски" in done.stdout or "день" in done.stdout
 
 
 def test_command_does_not_create_database(tmp_path):

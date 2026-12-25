@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from common import endpoints
+from common.console import use_utf8_output
 from common.db import connect, transaction
 from common.migrate import migrate
 from common.timeutil import LOCAL_TZ, to_utc_iso
@@ -400,6 +401,7 @@ def write_files(data: Dataset, out: Path) -> None:
 
 
 def main() -> None:
+    use_utf8_output()
     parser = argparse.ArgumentParser(description="Синтетические данные Garmin на 60 дней")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, help="папка для JSON")

@@ -12,6 +12,7 @@ import re
 import sqlite3
 from pathlib import Path
 
+from common.console import use_utf8_output
 from common.db import connect, db_path, transaction
 
 
@@ -68,6 +69,7 @@ def migrate(conn: sqlite3.Connection, directory: Path | None = None) -> list[int
 
 
 def main() -> None:
+    use_utf8_output()
     parser = argparse.ArgumentParser(description="Применить миграции к базе")
     parser.add_argument("--db", type=Path, default=None, help="по умолчанию DB_PATH")
     args = parser.parse_args()
