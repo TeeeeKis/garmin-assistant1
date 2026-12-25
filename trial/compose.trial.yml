@@ -1,0 +1,42 @@
+# Поверх compose.yml: вместо Garmin и Telegram отвечает контейнер mock.
+x-trial: &trial
+  image: garmin-assistant:trial
+  build: { context: ., target: trial }
+
+services:
+  mock:
+    <<: *trial
+    command: python /trial/mock_server.py serve
+    init: true
+    restart: unless-stopped
+    volumes: ["certs:/certs"]
+    networks:
+      default:
+        aliases: [api.telegram.org]
+    healthcheck:
+      test: python /trial/mock_server.py check
+      interval: 2s
+      retries: 30
+
+  pipeline:
+    <<: *trial
+    environment:
+      GARMIN_PERSONAL_API_BASE_URL: http://mock:8080
+    depends_on: { mock: { condition: service_healthy } }
+
+  bot: &telegram
+    <<: *trial
+    environment:
+      SSL_CERT_FILE: /certs/cert.pem
+    volumes: ["certs:/certs:ro"]
+    depends_on: { mock: { condition: service_healthy } }
+
+  guard: *telegram
+
+# Без выхода в интернет: до настоящего Telegram отсюда не дойти
+networks:
+  default:
+    internal: true
+
+volumes:
+  certs:
