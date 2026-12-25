@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "garmin-assistant"
+version = "0.1.0"
+description = "Личный сервис: Garmin -> SQLite -> аналитика -> Telegram"
+requires-python = ">=3.12"
+# tzdata нужна там, где в системе нет базы часовых поясов (Windows, slim-образы).
+dependencies = ["tzdata"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
