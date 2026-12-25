@@ -12,7 +12,7 @@ from typing import Any
 from collector.api import ApiError, GarminApi
 from common import endpoints
 from common.db import transaction
-from common.timeutil import utc_now_iso
+from common.timeutil import local_today, utc_now_iso
 
 SERVICE = "collector"
 # Своё имя, чтобы загрузку истории не приняли за свежую синхронизацию
@@ -20,8 +20,16 @@ BACKFILL_SERVICE = "collector_backfill"
 
 WINDOW_DAYS = 28  # у сна предел 31 день, у HRV он в Swagger не указан
 SETTLED_AFTER_DAYS = 3  # столько дней Garmin может досылать данные
-# Есть хотя бы одно из этих полей: в записи сна или HRV есть данные
-DATA_FIELDS = ("sleepTimeSeconds", "lastNightAvg")
+MARGIN_DAYS = 1  # вместе с WINDOW_DAYS не больше 31
+# Поля, которые Garmin заполняет и без записанной ночи. Имена из Swagger, кроме retro:
+# его и заготовку с deviceRemCapable, retro, sleepNeed прислал живой API 2026-12-26
+SERVICE_FIELDS = frozenset({
+    "calendarDate", "id", "userProfilePK", "ageGroup", "retro", "sleepVersion",
+    "deviceRemCapable", "sleepFromDevice", "sleepWindowConfirmed",
+    "sleepWindowConfirmationType", "spo2Threshold",
+    "sleepNeed", "nextSleepNeed", "sleepAlignment",
+    "createTimeStamp", "status", "feedbackPhrase", "baseline",  # HRV
+})
 MAX_ERRORS_IN_A_ROW = 3
 BACKFILL_PAUSE = 1  # секунда между запросами: лимиты Garmin не опубликованы
 
@@ -57,20 +65,51 @@ def logged_run(conn: sqlite3.Connection, service: str = SERVICE) -> Iterator[Non
 def fetch_sleep(
     api: GarminApi, start: date, end: date, errors: "Errors"
 ) -> dict[str, Any]:
-    return split_by_day("сон", api.sleep_summaries(start, end), start, end, errors)
+    return fetch_dated("сон", api.sleep_summaries, start, end, errors)
 
 
 def fetch_hrv(
     api: GarminApi, start: date, end: date, errors: "Errors"
 ) -> dict[str, Any]:
-    body = api.hrv_summaries(start, end)
-    if body is not None:  # None = ответ 204, данных нет
+    def load(first: date, last: date) -> Any:
+        body = api.hrv_summaries(first, last)
+        if body is None:  # ответ 204, данных нет
+            return None
         if not isinstance(body, dict):
             raise ApiError(f"HRV: {type(body).__name__} вместо объекта")
         if "hrvSummaries" not in body:
             raise ApiError("HRV: в ответе нет hrvSummaries")
-        body = body["hrvSummaries"]
-    return split_by_day("HRV", body, start, end, errors)
+        return body["hrvSummaries"]
+
+    return fetch_dated("HRV", load, start, end, errors)
+
+
+def fetch_dated(
+    name: str, load: Callable[[date, date], Any], start: date, end: date, errors: "Errors"
+) -> dict[str, Any]:
+    """День: запись. None = за день данных нет, дня нет в результате = неизвестно.
+
+    Период просим с запасом в день с каждой стороны: если Garmin сдвинет границы на день,
+    ни одна ночь не потеряется и не будет принята за пустую.
+    """
+    first = start - timedelta(days=MARGIN_DAYS)
+    last = max(end, min(end + timedelta(days=MARGIN_DAYS), local_today()))
+    by_day, shift = split_by_day(name, load(first, last), first, last, errors)
+    unsure = uncertain_days(by_day, shift)
+    result = {}
+    for day in days_between(start, end):
+        if day in unsure:
+            log.warning("%s: за %s ответ неясен, запрошу в следующий раз", name, day)
+        elif day in by_day:
+            result[day] = by_day[day]
+    return result
+
+
+def uncertain_days(by_day: dict[str, Any], shift: int) -> list[str]:
+    """Дни без записи у краёв периода, если в ответе были дни за его пределами."""
+    days = sorted(by_day)
+    edges = set(days[:shift] + days[-shift:]) if shift else set()
+    return [day for day in days if day in edges and by_day[day] is None]
 
 
 def fetch_activities(
@@ -204,11 +243,13 @@ def days_between(start: date, end: date) -> list[str]:
 
 def split_by_day(
     name: str, items: Any, start: date, end: date, errors: "Errors"
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int]:
     """Список элементов с calendarDate -> день: элемент. None = за день данных нет.
 
-    Запись, которую нельзя отнести к дню, не мешает остальным. Если в ней есть данные,
-    запуск закончится ошибкой, а дни, к которым она могла относиться, не попадут
+    Второе значение: на сколько дней ответ вышел за границы запроса.
+
+    Заготовка без даты и данных ничего не значит. Запись с данными, но без даты не мешает
+    сохранить остальные, но запуск закончится ошибкой, а дни, к которым она могла относиться, не попадут
     в результат: иначе они сохранились бы как дни без данных.
     """
     if items is None:  # пустое тело ответа
@@ -218,25 +259,25 @@ def split_by_day(
     by_day: dict[str, Any] = dict.fromkeys(days_between(start, end))
     repeated = set()
     lost_data = False
+    shift = 0
     for item in items:
         if not isinstance(item, dict):
             raise ApiError(f"{name}: в списке {type(item).__name__} вместо объекта")
         day = item.get("calendarDate")
         if not is_day(day):
-            has_data = any(item.get(field) is not None for field in DATA_FIELDS)
+            if not has_data(item):
+                continue  # так Garmin отвечает за день, ночь которого не записана
             # Только имена полей: значения это данные о здоровье
             filled = ", ".join(sorted(key for key, value in item.items() if value is not None))
-            text = (
-                f"{name}: запись без даты (calendarDate: {type(day).__name__}), "
-                f"{'данные есть' if has_data else 'данных нет'}, заполнены поля: {filled or 'нет'}"
+            lost_data = True
+            errors.add(
+                f"{name}: запись с данными, но без даты "
+                f"(calendarDate: {type(day).__name__}), заполнены поля: {filled}"
             )
-            if has_data:
-                lost_data = True
-                errors.add(text)
-            else:
-                log.warning("%s", text)
         elif day not in by_day:
             log.warning("%s: пропущена запись за %s, этот день не запрашивали", name, day)
+            outside = date.fromisoformat(day)
+            shift = max(shift, (start - outside).days, (outside - end).days)
         elif by_day[day] is not None:
             repeated.add(day)
         else:
@@ -245,8 +286,16 @@ def split_by_day(
         errors.add(f"{name}: две записи за {day}")
         del by_day[day]
     if lost_data:
-        return {day: item for day, item in by_day.items() if item is not None}
-    return by_day
+        by_day = {day: item for day, item in by_day.items() if item is not None}
+    return by_day, shift
+
+
+def has_data(item: dict[str, Any]) -> bool:
+    """Заполнено хоть одно поле, кроме служебных: тогда это ночь, а не заготовка."""
+    return any(
+        value not in (None, False, 0, "", "NONE", [], {}) and key not in SERVICE_FIELDS
+        for key, value in item.items()
+    )
 
 
 def is_day(value: Any) -> bool:

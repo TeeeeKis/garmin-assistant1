@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -123,6 +124,7 @@ def garmin(dataset, monkeypatch, tmp_path):
     monkeypatch.setenv("GARMIN_PERSONAL_API_KEY", KEY)
     monkeypatch.setenv("DB_PATH", str(tmp_path / "garmin.db"))
     monkeypatch.setattr(cli, "local_today", lambda: TODAY)
+    monkeypatch.setattr(sync, "local_today", lambda: TODAY)
 
     fake.pauses = []
     fake.token_cache = tmp_path / "token.json"
@@ -196,7 +198,7 @@ def test_seven_days_are_saved_unchanged(garmin, dataset, tmp_path):
     assert everything_saved(tmp_path) == expected(dataset, date(2026, 3, 6), TODAY)
     assert saved(tmp_path)[MISSING_NIGHTS[1].isoformat()] is None
     sleep = [query for _, path, query in garmin.requests if path == endpoints.SLEEP]
-    assert sleep == [{"startDate": ["2026-03-06"], "endDate": ["2026-03-12"]}]
+    assert sleep == [{"startDate": ["2026-03-05"], "endDate": ["2026-03-12"]}]
     assert runs(tmp_path) == [("collector", "ok", None)]
 
 
@@ -316,13 +318,14 @@ def nights(dataset, first, last):
 @pytest.mark.parametrize(
     "extra",
     [
-        {"calendarDate": None, "sleepTimeSeconds": None, "id": None},
+        # Набор полей заготовки с живого API, значения выдуманы
+        {"calendarDate": None, "sleepTimeSeconds": None, "deviceRemCapable": True,
+         "retro": False, "sleepNeed": {"baseline": 1}},
         {"sleepScores": {}},
-        {"calendarDate": "2026-03-13", "sleepTimeSeconds": 60},
-        {"calendarDate": "2026-03-05", "sleepTimeSeconds": 60},
+        {"calendarDate": None, "id": 5, "awakeCount": 0, "napTimeSeconds": 0},
     ],
 )
-def test_empty_or_foreign_record_does_not_lose_nights(garmin, dataset, tmp_path, extra):
+def test_empty_record_does_not_lose_nights(garmin, dataset, tmp_path, caplog, extra):
     # Так может выглядеть новый день сразу после полуночи
     start = date(2026, 3, 6)
     known = nights(dataset, start, TODAY - timedelta(days=1))
@@ -334,6 +337,25 @@ def test_empty_or_foreign_record_does_not_lose_nights(garmin, dataset, tmp_path,
         "2026-03-12": None,
     }
     assert runs(tmp_path) == [("collector", "ok", None)]
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_empty_records_do_not_make_backfill_repeat(history, tmp_path):
+    # В каждом окне заготовка вместо пустой ночи
+    original = history.data
+
+    def data(path, query):
+        status, headers, body = original(path, query)
+        if path == endpoints.SLEEP:
+            body = json.dumps([{"retro": True, "sleepNeed": {"baseline": 1}}, *json.loads(body)])
+        return status, headers, body
+
+    history.data = data
+    assert cli.main(BACKFILL) == 0
+    assert everything_saved(tmp_path) == expected(history.dataset, START, END)
+    history.requests.clear()
+    assert cli.main(BACKFILL) == 0
+    assert history.requests == []
 
 
 @pytest.mark.parametrize("day", [None, 1773273600000, "12.03.2026", "2026-W11-4"])
@@ -347,7 +369,7 @@ def test_night_without_date_is_an_error_but_others_are_saved(
     # Дней без записи в базе нет: они не выданы за дни без данных
     assert saved(tmp_path) == {item["calendarDate"]: item for item in known}
     error = runs(tmp_path)[0][2]
-    assert "запись без даты" in error and "note, sleepTimeSeconds" in error
+    assert "но без даты" in error and "note, sleepTimeSeconds" in error
     assert "98765" not in error + caplog.text and "PRIVATE" not in error + caplog.text
 
 
@@ -596,6 +618,7 @@ def test_activities_are_read_page_by_page(garmin, tmp_path):
 def history(garmin, monkeypatch):
     """Вся синтетика: 60 дней, три окна. Паузы между запросами не ждём."""
     monkeypatch.setattr(cli, "local_today", lambda: END)
+    monkeypatch.setattr(sync, "local_today", lambda: END)
     garmin.backfill_pauses = []
     monkeypatch.setattr(
         cli, "backfill", lambda *args: backfill(*args, sleep=garmin.backfill_pauses.append)
@@ -611,9 +634,9 @@ def test_backfill_loads_whole_history(history, dataset, tmp_path):
     assert everything_saved(tmp_path) == expected(dataset, START, END)
     windows = [query for _, path, query in history.requests if path == endpoints.SLEEP]
     assert windows == [
-        {"startDate": ["2026-03-19"], "endDate": ["2026-04-15"]},
-        {"startDate": ["2026-02-19"], "endDate": ["2026-03-18"]},
-        {"startDate": ["2026-02-15"], "endDate": ["2026-02-18"]},
+        {"startDate": ["2026-03-18"], "endDate": ["2026-04-15"]},
+        {"startDate": ["2026-02-18"], "endDate": ["2026-03-19"]},
+        {"startDate": ["2026-02-14"], "endDate": ["2026-02-19"]},
     ]
     assert len(history.backfill_pauses) == len(history.requests) - 1  # кроме токена
     assert runs(tmp_path) == [("collector_backfill", "ok", None)]
@@ -678,7 +701,7 @@ def test_days_saved_too_early_are_requested_again(history, tmp_path, monkeypatch
             if path == endpoints.DAILY_SUMMARY} == {"2026-04-13", "2026-04-14", "2026-04-15"}
     # И период просим только за них, а не всё окно
     assert [query for _, path, query in history.requests if path == endpoints.SLEEP] == [
-        {"startDate": ["2026-04-13"], "endDate": ["2026-04-15"]}
+        {"startDate": ["2026-04-12"], "endDate": ["2026-04-15"]}
     ]
 
 
@@ -778,3 +801,107 @@ def test_days_are_saved_all_or_nothing(db):
     with pytest.raises(sqlite3.IntegrityError):
         sync.save_days(db, endpoints.SLEEP, "сон", {"2026-03-11": None, "не дата": None})
     assert db.execute("SELECT count(*) FROM raw_payloads").fetchone()[0] == 0
+
+
+def shift_period(garmin, prefix, before, after):
+    """Garmin отдаёт период со сдвинутыми границами."""
+    original = garmin.data
+
+    def data(path, query):
+        if not path.startswith(prefix):
+            return original(path, query)
+        if path == endpoints.SLEEP:
+            first, last = (date.fromisoformat(query[name]) for name in ("startDate", "endDate"))
+        else:
+            first, last = map(date.fromisoformat, path.removeprefix(HRV_PATH).split("/"))
+        first, last = first + timedelta(days=before), last + timedelta(days=after)
+        if path == endpoints.SLEEP:
+            return original(path, {"startDate": str(first), "endDate": str(last)})
+        return original(f"{HRV_PATH}{first}/{last}", query)
+
+    garmin.data = data
+
+
+@pytest.mark.parametrize("path", [endpoints.SLEEP, HRV_PATH])
+@pytest.mark.parametrize(("before", "after"), [(1, 1), (-1, 0), (0, 1), (1, -1)])
+def test_shifted_period_loses_no_nights(history, dataset, tmp_path, path, before, after):
+    shift_period(history, path, before, after)
+    if after < 0:  # сегодняшний день при таком сдвиге получить нельзя
+        history.dataset = without_night(history.dataset, END)
+    assert cli.main(BACKFILL) == 0
+    assert everything_saved(tmp_path) == expected(history.dataset, START, END)
+
+
+def test_period_shifted_back_loses_no_nights(history, tmp_path):
+    shift_period(history, endpoints.SLEEP, -1, -1)
+    assert cli.main(BACKFILL) == 0
+    wanted = expected(history.dataset, START, END)
+    # Сегодняшнюю ночь при таком сдвиге получить нельзя. В базе её нет, а не "нет данных"
+    del wanted[endpoints.SLEEP, END.isoformat()]
+    assert everything_saved(tmp_path) == wanted
+
+
+def without_night(dataset, day):
+    empty = {(endpoints.SLEEP, day): None, (endpoints.HRV, day): None}
+    return replace(dataset, raw={**dataset.raw, **empty})
+
+
+def test_big_shift_leaves_days_unknown(garmin, dataset, tmp_path):
+    # Ответ на 4 дня раньше: про последние дни периода ничего не известно
+    shift_period(garmin, endpoints.SLEEP, -4, -4)
+    assert cli.main(["sync", "--days", "7"]) == 0
+    assert saved(tmp_path) == {
+        day: item for (path, day), item in expected(
+            dataset, date(2026, 3, 6), date(2026, 3, 8)
+        ).items() if path == endpoints.SLEEP
+    }
+
+
+def test_repeated_backfill_does_not_ask_for_absent_nights(history, tmp_path):
+    # Лишний день в каждом ответе не заставляет спрашивать пустые ночи снова и снова
+    shift_period(history, endpoints.SLEEP, -1, 0)
+    history.dataset = without_night(history.dataset, date(2026, 3, 18))
+    assert cli.main(BACKFILL) == 0
+    assert saved(tmp_path)["2026-03-18"] is None
+    history.requests.clear()
+    assert cli.main(BACKFILL) == 0
+    assert history.requests == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"sleepScores": {"overall": {"value": 98765}}},
+        {"deepSleepSeconds": 98765},
+        {"sleepStartTimestampGMT": 98765},
+        {"averageSpO2Value": 98765, "retro": True},
+        {"dailyNapDTOS": [{"note": 98765}]},
+    ],
+)
+def test_any_sleep_field_counts_as_data(garmin, tmp_path, fields):
+    garmin.planned = [(200, {}, json.dumps([fields]))]
+    assert cli.main(["sync"]) == 1
+    assert saved(tmp_path) == {}
+    assert "запись с данными, но без даты" in runs(tmp_path)[0][2]
+
+
+def test_hrv_without_date_is_an_error(garmin, tmp_path):
+    body = {"hrvSummaries": [{"lastNightAvg": 98765}]}
+    garmin.planned_for = {HRV_PATH: [(200, {}, json.dumps(body))]}
+    assert cli.main(["sync"]) == 1
+    assert saved(tmp_path, endpoints.HRV) == {}
+    assert runs(tmp_path)[0][2].startswith("HRV: запись с данными, но без даты")
+
+
+def test_strange_date_is_not_printed(garmin, tmp_path, caplog):
+    garmin.planned = [(200, {}, '[{"calendarDate": "PRIVATE", "sleepTimeSeconds": 60}]')]
+    assert cli.main(["sync"]) == 1
+    assert "PRIVATE" not in runs(tmp_path)[0][2] + caplog.text
+
+
+def test_foreign_item_in_list_saves_nothing(garmin, dataset, tmp_path):
+    known = nights(dataset, date(2026, 3, 10), TODAY)
+    garmin.planned = [(200, {}, json.dumps([*known, "PRIVATE"]))]
+    assert cli.main(["sync"]) == 1
+    assert saved(tmp_path) == {}
+    assert runs(tmp_path)[0][2] == "сон: в списке str вместо объекта"
