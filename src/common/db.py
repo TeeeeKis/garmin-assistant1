@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,6 +13,23 @@ BUSY_TIMEOUT_MS = 10_000
 
 def db_path() -> Path:
     return Path(os.environ.get("DB_PATH") or DEFAULT_DB_PATH)
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Включить WAL, если несколько сервисов впервые открыли базу одновременно.
+
+    При смене режима SQLite может сразу вернуть "database is locked", не дожидаясь
+    busy_timeout, поэтому ждём сами.
+    """
+    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
 
 
 def connect(path: str | Path | None = None) -> sqlite3.Connection:
@@ -25,7 +43,7 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(target, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL")
+        _enable_wal(conn)
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
     except BaseException:

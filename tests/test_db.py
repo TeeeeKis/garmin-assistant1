@@ -80,6 +80,21 @@ def test_parallel_migrate(tmp_path):
     assert sorted(results) == [[], [], [], [], [], [1]]
 
 
+def test_connect_waits_while_new_database_is_locked(tmp_path):
+    """Без ожидания в connect() включение WAL падает с "database is locked"."""
+    path = tmp_path / "busy.db"
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    other.execute("CREATE TABLE t (x)")
+    release = threading.Timer(0.3, other.execute, ["COMMIT"])
+    release.start()
+    conn = connect(path)
+    release.join()
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    conn.close()
+    other.close()
+
+
 def test_broken_migration_rolls_back(tmp_path):
     folder = tmp_path / "migrations"
     folder.mkdir()
@@ -147,6 +162,23 @@ def test_unknown_verdict_and_status_are_rejected(db):
         db.execute(
             "INSERT INTO sync_log (service, started_at, status) VALUES ('bot', ?, 'fine')", (NOW,)
         )
+
+
+def add_climb(db, rpe):
+    db.execute(
+        "INSERT INTO journal (date, rpe, created_at) VALUES ('2026-03-01', ?, ?)", (rpe, NOW)
+    )
+
+
+@pytest.mark.parametrize("rpe", [0, 11, -1])
+def test_rpe_outside_1_to_10_is_rejected(db, rpe):
+    with pytest.raises(sqlite3.IntegrityError):
+        add_climb(db, rpe)
+
+
+@pytest.mark.parametrize("rpe", [1, 10, None])
+def test_rpe_limits_and_null_are_accepted(db, rpe):
+    add_climb(db, rpe)
 
 
 def test_broken_json_can_be_stored_in_raw(db):
