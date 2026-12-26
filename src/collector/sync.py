@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, timedelta
 from time import sleep as real_sleep
 from typing import Any
@@ -36,9 +37,15 @@ BACKFILL_PAUSE = 1  # секунда между запросами: лимиты
 log = logging.getLogger(__name__)
 
 
+@dataclass
+class Run:
+    note: str | None = None
+
+
 @contextmanager
-def logged_run(conn: sqlite3.Connection, service: str = SERVICE) -> Iterator[None]:
-    """Строка в sync_log: running, затем ok или error."""
+def logged_run(conn: sqlite3.Connection, service: str = SERVICE) -> Iterator["Run"]:
+    """Строка в sync_log: running, затем ok или error. Замечания пишутся и при ok."""
+    run = Run()
     run_id = conn.execute(
         "INSERT INTO sync_log (service, started_at, status) VALUES (?, ?, 'running')",
         (service, utc_now_iso()),
@@ -51,7 +58,7 @@ def logged_run(conn: sqlite3.Connection, service: str = SERVICE) -> Iterator[Non
         )
 
     try:
-        yield
+        yield run
     except ApiError as error:
         finish("error", str(error))
         raise
@@ -59,17 +66,17 @@ def logged_run(conn: sqlite3.Connection, service: str = SERVICE) -> Iterator[Non
         # Чужой текст не пишем: в нём может быть что угодно
         finish("error", type(error).__name__)
         raise
-    finish("ok", None)
+    finish("ok", run.note)
 
 
 def fetch_sleep(
-    api: GarminApi, start: date, end: date, errors: "Errors"
+    api: GarminApi, start: date, end: date, outcome: "Outcome"
 ) -> dict[str, Any]:
-    return fetch_dated("сон", api.sleep_summaries, start, end, errors)
+    return fetch_dated("сон", api.sleep_summaries, start, end, outcome)
 
 
 def fetch_hrv(
-    api: GarminApi, start: date, end: date, errors: "Errors"
+    api: GarminApi, start: date, end: date, outcome: "Outcome"
 ) -> dict[str, Any]:
     def load(first: date, last: date) -> Any:
         body = api.hrv_summaries(first, last)
@@ -81,11 +88,11 @@ def fetch_hrv(
             raise ApiError("HRV: в ответе нет hrvSummaries")
         return body["hrvSummaries"]
 
-    return fetch_dated("HRV", load, start, end, errors)
+    return fetch_dated("HRV", load, start, end, outcome)
 
 
 def fetch_dated(
-    name: str, load: Callable[[date, date], Any], start: date, end: date, errors: "Errors"
+    name: str, load: Callable[[date, date], Any], start: date, end: date, outcome: "Outcome"
 ) -> dict[str, Any]:
     """День: запись. None = за день данных нет, дня нет в результате = неизвестно.
 
@@ -94,14 +101,20 @@ def fetch_dated(
     """
     first = start - timedelta(days=MARGIN_DAYS)
     last = max(end, min(end + timedelta(days=MARGIN_DAYS), local_today()))
-    by_day, shift = split_by_day(name, load(first, last), first, last, errors)
-    unsure = uncertain_days(by_day, shift)
-    result = {}
-    for day in days_between(start, end):
-        if day in unsure:
-            log.warning("%s: за %s ответ неясен, запрошу в следующий раз", name, day)
-        elif day in by_day:
-            result[day] = by_day[day]
+    by_day, shift, reasons = split_by_day(name, load(first, last), first, last)
+    asked = days_between(start, end)
+    unsure = [day for day in uncertain_days(by_day, shift) if day in asked]
+    if unsure:
+        reasons.append("Garmin прислал другой период")
+    result = {day: by_day[day] for day in asked if day in by_day and day not in unsure}
+    skipped = [day for day in asked if day not in result]
+    if skipped:
+        reasons.append(f"не записаны дни: {', '.join(skipped)}")
+    if reasons:
+        text = f"{name}: {'; '.join(reasons)}"
+        if not result:
+            raise ApiError(text)
+        outcome.note(text)
     return result
 
 
@@ -113,7 +126,7 @@ def uncertain_days(by_day: dict[str, Any], shift: int) -> list[str]:
 
 
 def fetch_activities(
-    api: GarminApi, start: date, end: date, errors: "Errors"
+    api: GarminApi, start: date, end: date, outcome: "Outcome"
 ) -> dict[str, Any]:
     by_day: dict[str, Any] = {day: [] for day in days_between(start, end)}
     seen = set()
@@ -148,11 +161,17 @@ RANGED = (
 )
 
 
-class Errors:
-    """Сбой одного запроса не мешает остальным, но запуск закончится ошибкой."""
+class Outcome:
+    """Итог запуска: сбои и замечания.
+
+    Сбой одного запроса не мешает остальным, но запуск закончится ошибкой.
+    Замечание: ответ сохранён не полностью. Запуск успешен, иначе один непонятный день
+    остановил бы normalizer и всё, что после него.
+    """
 
     def __init__(self) -> None:
-        self.messages: list[str] = []
+        self.failures: list[str] = []
+        self.notes: list[str] = []
         self.in_a_row = 0
 
     @contextmanager
@@ -162,35 +181,41 @@ class Errors:
         except ApiError as error:
             if error.stops_run:
                 raise
-            self.add(str(error))
+            log.error("%s", error)
+            self.failures.append(str(error))
             self.in_a_row += 1
             if self.in_a_row == MAX_ERRORS_IN_A_ROW:  # похоже, Garmin не работает совсем
-                self.raise_if_any()
+                self.finish()
         else:
             self.in_a_row = 0
 
-    def add(self, message: str) -> None:
-        log.error("%s", message)
-        self.messages.append(message)
+    def note(self, message: str) -> None:
+        log.warning("%s", message)
+        self.notes.append(message)
 
-    def raise_if_any(self) -> None:
-        if self.messages:
-            rest = len(self.messages) - 3
-            text = "; ".join(self.messages[:3]) + (f"; и ещё {rest}" if rest > 0 else "")
+    def finish(self) -> str | None:
+        """Ошибка, если были сбои, иначе текст замечаний."""
+        messages = self.failures + self.notes
+        rest = len(messages) - 3
+        text = "; ".join(messages[:3]) + (f"; и ещё {rest}" if rest > 0 else "")
+        if self.failures:
             raise ApiError(text)
+        return text or None
 
 
-def sync_days(conn: sqlite3.Connection, api: GarminApi, start: date, end: date) -> None:
-    """Запросить все дни заново: Garmin досылает данные позже."""
-    errors = Errors()
+def sync_days(
+    conn: sqlite3.Connection, api: GarminApi, start: date, end: date
+) -> str | None:
+    """Запросить все дни заново: Garmin досылает данные позже. Возвращает замечания."""
+    outcome = Outcome()
     for name, endpoint, fetch in RANGED:
-        with errors.collect():
-            save_days(conn, endpoint, name, fetch(api, start, end, errors))
+        with outcome.collect():
+            save_days(conn, endpoint, name, fetch(api, start, end, outcome))
     for day in days_between(start, end):
-        with errors.collect():
+        with outcome.collect():
             summary = fetch_summary(api, date.fromisoformat(day))
             save_days(conn, endpoints.DAILY_SUMMARY, "сводка", summary)
-    errors.raise_if_any()
+    return outcome.finish()
 
 
 def backfill(
@@ -199,29 +224,29 @@ def backfill(
     start: date,
     end: date,
     sleep: Callable[[float], None] = real_sleep,
-) -> None:
-    """Загрузить историю от новых дней к старым.
+) -> str | None:
+    """Загрузить историю от новых дней к старым. Возвращает замечания.
 
     Место остановки отдельно не хранится: каждый ответ сразу попадает в raw_payloads,
     а при следующем запуске запрашиваются только дни, которых там нет.
     """
-    errors = Errors()
+    outcome = Outcome()
     while end >= start:
         first = max(start, end - timedelta(days=WINDOW_DAYS - 1))
         for name, endpoint, fetch in RANGED:
             missing = missing_days(conn, endpoint, first, end)
             if missing:
-                with errors.collect():
-                    by_day = fetch(api, missing[0], missing[-1], errors)
+                with outcome.collect():
+                    by_day = fetch(api, missing[0], missing[-1], outcome)
                     save_days(conn, endpoint, name, by_day)
                 sleep(BACKFILL_PAUSE)
         for day in reversed(missing_days(conn, endpoints.DAILY_SUMMARY, first, end)):
-            with errors.collect():
+            with outcome.collect():
                 save_days(conn, endpoints.DAILY_SUMMARY, "сводка", fetch_summary(api, day))
             sleep(BACKFILL_PAUSE)
         log.info("история: %s..%s пройдены", first, end)
         end = first - timedelta(days=1)
-    errors.raise_if_any()
+    return outcome.finish()
 
 
 def missing_days(conn: sqlite3.Connection, endpoint: str, start: date, end: date) -> list[date]:
@@ -242,14 +267,14 @@ def days_between(start: date, end: date) -> list[str]:
 
 
 def split_by_day(
-    name: str, items: Any, start: date, end: date, errors: "Errors"
-) -> tuple[dict[str, Any], int]:
+    name: str, items: Any, start: date, end: date
+) -> tuple[dict[str, Any], int, list[str]]:
     """Список элементов с calendarDate -> день: элемент. None = за день данных нет.
 
-    Второе значение: на сколько дней ответ вышел за границы запроса.
+    Ещё возвращает, на сколько дней ответ вышел за границы запроса и что в нём непонятно.
 
     Заготовка без даты и данных ничего не значит. Запись с данными, но без даты не мешает
-    сохранить остальные, но запуск закончится ошибкой, а дни, к которым она могла относиться, не попадут
+    сохранить остальные, но дни, к которым она могла относиться, не попадут
     в результат: иначе они сохранились бы как дни без данных.
     """
     if items is None:  # пустое тело ответа
@@ -259,6 +284,7 @@ def split_by_day(
     by_day: dict[str, Any] = dict.fromkeys(days_between(start, end))
     repeated = set()
     lost_data = False
+    reasons = []
     shift = 0
     for item in items:
         if not isinstance(item, dict):
@@ -270,8 +296,8 @@ def split_by_day(
             # Только имена полей: значения это данные о здоровье
             filled = ", ".join(sorted(key for key, value in item.items() if value is not None))
             lost_data = True
-            errors.add(
-                f"{name}: запись с данными, но без даты "
+            reasons.append(
+                "запись с данными, но без даты "
                 f"(calendarDate: {type(day).__name__}), заполнены поля: {filled}"
             )
         elif day not in by_day:
@@ -283,11 +309,11 @@ def split_by_day(
         else:
             by_day[day] = item
     for day in sorted(repeated):
-        errors.add(f"{name}: две записи за {day}")
+        reasons.append(f"две записи за {day}")
         del by_day[day]
     if lost_data:
         by_day = {day: item for day, item in by_day.items() if item is not None}
-    return by_day, shift
+    return by_day, shift, reasons
 
 
 def has_data(item: dict[str, Any]) -> bool:
