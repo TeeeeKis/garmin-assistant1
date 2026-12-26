@@ -1,6 +1,6 @@
 """Команды эксплуатации.
 
-ops pipeline                       цепочка по расписанию (SYNC_EVERY_HOURS)
+ops pipeline                       цепочка по расписанию (SYNC_EVERY_HOURS, по умолчанию 4)
 ops pipeline --once                одна цепочка сейчас
 ops guard                          ежедневный бэкап и предупреждения в Telegram
 ops backup                         бэкап сейчас
@@ -29,11 +29,12 @@ from ops.guard import Guard
 from ops.pipeline import Busy, Pipeline, database_free, database_in_use, hold
 
 INTERVAL_NAME = "SYNC_EVERY_HOURS"
+DEFAULT_HOURS = "4"  # 36 запросов к Garmin в сутки, лимит он не публикует
 EXPIRES_NAME = "GARMIN_KEY_EXPIRES_ON"
 
 
 def read_interval() -> timedelta:
-    text = os.environ.get(INTERVAL_NAME, "").strip() or "1"
+    text = os.environ.get(INTERVAL_NAME, "").strip() or DEFAULT_HOURS
     if not text.isdecimal() or not 1 <= int(text) <= 12:
         raise SystemExit(f"{INTERVAL_NAME}: нужно целое число часов от 1 до 12")
     return timedelta(hours=int(text))

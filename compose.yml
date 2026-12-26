@@ -18,13 +18,13 @@ x-service: &service
     options: { max-size: 10m, max-file: "3" }
 
 services:
-  # Каждый час: collector -> normalizer -> analytics
+  # Раз в 4 часа: collector -> normalizer -> analytics
   pipeline:
     <<: *service
     command: ops pipeline
     environment:
       GARMIN_PERSONAL_API_KEY: ${GARMIN_PERSONAL_API_KEY:?заполните в .env}
-      SYNC_EVERY_HOURS: ${SYNC_EVERY_HOURS:-1}
+      SYNC_EVERY_HOURS: ${SYNC_EVERY_HOURS:-4}
     volumes:
       - data:/data
       - garmin-token:/home/app/.config/garmin

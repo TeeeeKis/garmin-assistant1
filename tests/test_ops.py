@@ -8,6 +8,7 @@ import sys
 import time
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -556,7 +557,10 @@ def test_failed_backup_does_not_block_alerts(world, monkeypatch):
 
 def test_settings(monkeypatch):
     monkeypatch.delenv("SYNC_EVERY_HOURS", raising=False)
-    assert read_interval() == timedelta(hours=1)
+    assert read_interval() == timedelta(hours=4)
+    root = Path(__file__).resolve().parents[1]  # то же значение и там, где его видит человек
+    assert "SYNC_EVERY_HOURS=4\n" in (root / ".env.example").read_text(encoding="utf-8")
+    assert "${SYNC_EVERY_HOURS:-4}" in (root / "compose.yml").read_text(encoding="utf-8")
     for text in ("0", "13", "1.5", "час"):
         monkeypatch.setenv("SYNC_EVERY_HOURS", text)
         with pytest.raises(SystemExit):
