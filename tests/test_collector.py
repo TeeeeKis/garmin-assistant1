@@ -359,26 +359,69 @@ def test_empty_records_do_not_make_backfill_repeat(history, tmp_path):
 
 
 @pytest.mark.parametrize("day", [None, 1773273600000, "12.03.2026", "2026-W11-4"])
-def test_night_without_date_is_an_error_but_others_are_saved(
+def test_night_without_date_is_a_note_and_others_are_saved(
     garmin, dataset, tmp_path, caplog, day
 ):
     known = nights(dataset, date(2026, 3, 6), TODAY - timedelta(days=1))
     lost = {"calendarDate": day, "sleepTimeSeconds": 98765, "note": "PRIVATE"}
     garmin.planned = [(200, {}, json.dumps([*known, lost]))]
-    assert cli.main(["sync", "--days", "7"]) == 1
+    assert cli.main(["sync", "--days", "7"]) == 0
     # Дней без записи в базе нет: они не выданы за дни без данных
     assert saved(tmp_path) == {item["calendarDate"]: item for item in known}
-    error = runs(tmp_path)[0][2]
+    _, status, error = runs(tmp_path)[0]
+    assert status == "ok"
+    assert error.endswith("не записаны дни: 2026-03-10, 2026-03-11, 2026-03-12")
     assert "но без даты" in error and "note, sleepTimeSeconds" in error
     assert "98765" not in error + caplog.text and "PRIVATE" not in error + caplog.text
 
 
-def test_two_records_for_one_day_are_not_guessed(garmin, dataset, tmp_path):
+def test_two_records_for_one_day_are_not_guessed(garmin, dataset, tmp_path, capsys):
     known = nights(dataset, date(2026, 3, 6), TODAY)
     garmin.planned = [(200, {}, json.dumps([*known, known[-1]]))]
-    assert cli.main(["sync", "--days", "7"]) == 1
+    assert cli.main(["sync", "--days", "7"]) == 0
     assert "2026-03-12" not in saved(tmp_path) and len(saved(tmp_path)) == 6
-    assert runs(tmp_path)[0][2] == "сон: две записи за 2026-03-12"
+    note = "сон: две записи за 2026-03-12; не записаны дни: 2026-03-12"
+    assert runs(tmp_path) == [("collector", "ok", note)]
+    assert f"Замечание: {note}" in capsys.readouterr().err
+
+
+def test_unclear_day_keeps_its_saved_night(garmin, dataset, tmp_path):
+    assert cli.main(["sync"]) == 0
+    before = everything_saved(tmp_path)
+    known = nights(dataset, date(2026, 3, 10), TODAY)
+    garmin.planned = [(200, {}, json.dumps([*known, known[-1]]))]
+    assert cli.main(["sync"]) == 0
+    assert everything_saved(tmp_path) == before
+
+
+def test_answer_without_a_single_saved_day_is_an_error(garmin, dataset, tmp_path):
+    known = nights(dataset, TODAY, TODAY)
+    garmin.planned = [(200, {}, json.dumps(known * 2))]
+    assert cli.main(["sync", "--days", "1"]) == 1
+    assert saved(tmp_path) == {}
+    assert runs(tmp_path)[0][1] == "error"
+
+
+def test_note_does_not_hide_a_failure(garmin, dataset, tmp_path):
+    known = nights(dataset, date(2026, 3, 10), TODAY)
+    garmin.planned = [(200, {}, json.dumps([*known, known[-1]]))]
+    garmin.planned_for = {HRV_PATH: [(403, {}, "")]}
+    assert cli.main(["sync"]) == 1
+    _, status, error = runs(tmp_path)[0]
+    assert status == "error"
+    assert "HRV: HTTP 403" in error and "две записи за 2026-03-12" in error
+
+
+def test_backfill_with_unclear_day_is_ok_and_asks_again(history, dataset, tmp_path, capsys):
+    known = nights(dataset, date(2026, 3, 18), END)
+    history.planned = [(200, {}, json.dumps([*known, known[-5]]))]
+    unclear = known[-5]["calendarDate"]
+    assert cli.main(BACKFILL) == 0
+    assert unclear not in saved(tmp_path) and len(everything_saved(tmp_path)) == 239
+    assert f"не записаны дни: {unclear}" in capsys.readouterr().err
+    assert runs(tmp_path)[0][:2] == ("collector_backfill", "ok")
+    assert cli.main(BACKFILL) == 0
+    assert everything_saved(tmp_path) == expected(dataset, START, END)
 
 
 def test_lost_night_keeps_saved_data(garmin, dataset, tmp_path):
@@ -839,6 +882,8 @@ def test_period_shifted_back_loses_no_nights(history, tmp_path):
     # Сегодняшнюю ночь при таком сдвиге получить нельзя. В базе её нет, а не "нет данных"
     del wanted[endpoints.SLEEP, END.isoformat()]
     assert everything_saved(tmp_path) == wanted
+    note = "сон: Garmin прислал другой период; не записаны дни: 2026-04-15"
+    assert runs(tmp_path) == [("collector_backfill", "ok", note)]
 
 
 def without_night(dataset, day):
@@ -855,6 +900,7 @@ def test_big_shift_leaves_days_unknown(garmin, dataset, tmp_path):
             dataset, date(2026, 3, 6), date(2026, 3, 8)
         ).items() if path == endpoints.SLEEP
     }
+    assert "другой период" in runs(tmp_path)[0][2]
 
 
 def test_repeated_backfill_does_not_ask_for_absent_nights(history, tmp_path):
