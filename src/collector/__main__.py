@@ -82,29 +82,36 @@ def check() -> None:
     print(f"Ключ принят. Токен действует до {expires:%Y-%m-%d %H:%M}.")
 
 
+def print_note(note: str | None) -> None:
+    if note:
+        print(f"Замечание: {note}", file=sys.stderr)
+
+
 def sync(days: int, show: bool) -> None:
     end = local_today()
     start = end - timedelta(days=days - 1)
     conn = connect()
     try:
         migrate(conn)
-        with logged_run(conn), make_api() as api:
-            sync_days(conn, api, start, end)
+        with logged_run(conn) as run, make_api() as api:
+            run.note = sync_days(conn, api, start, end)
         if show:
             show_days(conn, start, end)
     finally:
         conn.close()
+    print_note(run.note)
 
 
 def run_backfill(start: date) -> None:
     conn = connect()
     try:
         migrate(conn)
-        with logged_run(conn, BACKFILL_SERVICE), make_api() as api:
-            backfill(conn, api, start, local_today())
+        with logged_run(conn, BACKFILL_SERVICE) as run, make_api() as api:
+            run.note = backfill(conn, api, start, local_today())
     finally:
         conn.close()
     print(f"История с {start} загружена.")
+    print_note(run.note)
 
 
 def show_days(conn: sqlite3.Connection, start: date, end: date) -> None:
