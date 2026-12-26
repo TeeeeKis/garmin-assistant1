@@ -24,6 +24,7 @@ analytics = "analytics.__main__:main"
 bot = "bot.__main__:entry"
 collector = "collector.__main__:entry"
 normalizer = "normalizer.__main__:main"
+ops = "ops.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

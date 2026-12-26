@@ -1,0 +1,56 @@
+# Запуск: docker compose up -d --build
+# Секреты берутся из .env рядом с этим файлом. Порты наружу не открываются.
+name: garmin-assistant
+
+x-service: &service
+  image: garmin-assistant
+  build: .
+  init: true
+  # Поднимается после сбоя и после перезагрузки хоста, кроме остановленного вручную
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  stop_grace_period: 30s
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  # Раз в 4 часа: collector -> normalizer -> analytics
+  pipeline:
+    <<: *service
+    command: ops pipeline
+    environment:
+      GARMIN_PERSONAL_API_KEY: ${GARMIN_PERSONAL_API_KEY:?заполните в .env}
+      SYNC_EVERY_HOURS: ${SYNC_EVERY_HOURS:-4}
+    volumes:
+      - data:/data
+      - garmin-token:/home/app/.config/garmin
+
+  bot:
+    <<: *service
+    # hold не даёт заменить базу, пока бот работает
+    command: ops hold bot run
+    environment: &telegram
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?заполните в .env}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?заполните в .env}
+    volumes:
+      - data:/data
+
+  # Ежедневный бэкап и предупреждения в Telegram
+  guard:
+    <<: *service
+    command: ops guard
+    environment:
+      <<: *telegram
+      GARMIN_KEY_EXPIRES_ON: ${GARMIN_KEY_EXPIRES_ON:?заполните в .env, вид YYYY-MM-DD}
+    volumes:
+      - data:/data
+      - backups:/backups
+
+volumes:
+  data:
+  backups:
+  garmin-token:

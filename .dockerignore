@@ -1,0 +1,10 @@
+# В образ попадает только перечисленное: ни .env, ни базы
+*
+!pyproject.toml
+!src
+!migrations
+!trial
+**/__pycache__
+**/*.egg-info
+**/*.db
+**/.env
