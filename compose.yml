@@ -31,7 +31,8 @@ services:
 
   bot:
     <<: *service
-    command: bot run
+    # hold не даёт заменить базу, пока бот работает
+    command: ops hold bot run
     environment: &telegram
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?заполните в .env}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?заполните в .env}

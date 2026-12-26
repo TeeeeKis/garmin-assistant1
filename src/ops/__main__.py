@@ -4,6 +4,7 @@ ops pipeline                       цепочка по расписанию (SYN
 ops pipeline --once                одна цепочка сейчас
 ops guard                          ежедневный бэкап и предупреждения в Telegram
 ops backup                         бэкап сейчас
+ops hold КОМАНДА                   запустить сервис с отметкой «база занята»
 ops restore ФАЙЛ|latest --to ФАЙЛ  восстановить и сверить число строк
 """
 
@@ -25,7 +26,7 @@ from common.migrate import migrate
 from common.timeutil import local_today
 from ops import backup
 from ops.guard import Guard
-from ops.pipeline import Pipeline, lock_is_free
+from ops.pipeline import Busy, Pipeline, database_free, database_in_use, hold
 
 INTERVAL_NAME = "SYNC_EVERY_HOURS"
 EXPIRES_NAME = "GARMIN_KEY_EXPIRES_ON"
@@ -70,9 +71,16 @@ def run_restore(source: str, target: Path, replace: bool) -> None:
         path = found[-1]
     else:
         path = Path(source)
-    if replace and target.exists() and not lock_is_free():
-        raise backup.BackupError("цепочка работает. Сначала остановите сервисы")
-    counts = backup.restore(path, target, replace)
+    if replace:
+        try:
+            with database_free():
+                counts = backup.restore(path, target, replace)
+        except Busy:
+            raise backup.BackupError(
+                "с базой работают бот, цепочка или сторож. Сначала: docker compose stop"
+            ) from None
+    else:
+        counts = backup.restore(path, target)
     print(f"{path} -> {target}")
     for table, count in counts.items():
         print(f"  {table}: {count}")
@@ -87,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
     pipeline_parser.add_argument("--once", action="store_true", help="один раз и выйти")
     commands.add_parser("guard", help="бэкап и предупреждения")
     commands.add_parser("backup", help="бэкап сейчас")
+    hold_parser = commands.add_parser("hold", help="запустить сервис с отметкой о работе")
+    hold_parser.add_argument("service", nargs=argparse.REMAINDER, help="команда")
     restore_parser = commands.add_parser("restore", help="восстановить из бэкапа")
     restore_parser.add_argument("source", help="файл бэкапа или latest")
     restore_parser.add_argument("--to", type=Path, required=True, help="куда")
@@ -100,14 +110,23 @@ def main(argv: list[str] | None = None) -> int:
             on_stop(pipeline.stop)
             if args.once:
                 return 0 if pipeline.run_once() else 1
-            pipeline.run_forever()
+            with database_in_use():
+                pipeline.run_forever()
         elif args.command == "guard":
-            run_guard()
+            with database_in_use():
+                run_guard()
+        elif args.command == "hold":
+            if not args.service:
+                parser.error("нужна команда")
+            hold(args.service)
         elif args.command == "backup":
             path, counts = backup.make_backup(db_path(), backup.backup_dir(), local_today())
             print(f"{path}: строк {sum(counts.values())}, копия проверена")
         else:
             run_restore(args.source, args.to, args.replace)
+    except Busy:
+        print("Ошибка: идёт замена базы, запуск невозможен", file=sys.stderr)
+        return 1
     except (backup.BackupError, OSError) as error:
         print(f"Ошибка: {error}", file=sys.stderr)
         return 1

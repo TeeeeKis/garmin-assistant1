@@ -3,27 +3,35 @@
 Сервисы запускаются отдельными процессами, их код не меняется. Следующий шаг идёт
 только после кода выхода 0. Вторую цепочку не пускает блокировка файла: она общая
 для всех контейнеров с этим томом и снимается сама, если процесс убит.
+
+Пропущенные дни загружает отдельный шаг после удачного sync. Его неудача цепочку не
+прерывает: иначе один день, на который Garmin отвечает непонятно, остановил бы и новые.
 """
 
 import logging
+import os
 import signal
 import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, timedelta
 
+from collector.sync import BACKFILL_SERVICE
 from collector.sync import SERVICE as COLLECTOR
-from collector.sync import SETTLED_AFTER_DAYS, WINDOW_DAYS
+from common import endpoints
 from common.db import connect, db_path
 from common.migrate import migrate
-from common.timeutil import LOCAL_TZ, local_today
+from common.timeutil import local_today
 
 STEP_TIMEOUT_S = 45 * 60  # с запасом на паузы сборщика при 429 и 5xx
 STOP_TIMEOUT_S = 10
 POLL_S = 1
+SYNC_DAYS = 3
+CATCH_UP_DAYS = 90  # более старые пропуски сами не догоняем, для них есть collector backfill
+CATCH_UP_EVERY = timedelta(hours=6)  # день, который не загружается, не должен тратить лимит Garmin
 
 log = logging.getLogger(__name__)
 
@@ -32,44 +40,88 @@ class AlreadyRunning(Exception):
     """Цепочка уже работает в другом процессе."""
 
 
+class Busy(Exception):
+    """С базой работают другие процессы."""
+
+
 @contextmanager
-def chain_lock() -> Iterator[int]:
+def _locked(name: str, *, shared: bool = False) -> Iterator[int]:
     import fcntl  # на Windows его нет, а остальные команды там должны работать
 
-    path = db_path().with_name("pipeline.lock")
+    path = db_path().with_name(name)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as file:
         try:
-            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(file, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise AlreadyRunning from None
+            raise Busy from None
         yield file.fileno()
+
+
+@contextmanager
+def chain_lock() -> Iterator[int]:
+    try:
+        with _locked("pipeline.lock") as lock:
+            yield lock
+    except Busy:
+        raise AlreadyRunning from None
+
+
+@contextmanager
+def database_in_use() -> Iterator[int]:
+    """Отметка постоянно работающего сервиса. Их может быть несколько сразу."""
+    with _locked("services.lock", shared=True) as lock:
+        yield lock
+
+
+@contextmanager
+def database_free() -> Iterator[None]:
+    """Для замены базы: ни один сервис не работает и не запустится до конца замены."""
+    with _locked("services.lock"), _locked("pipeline.lock"):
+        yield
+
+
+def hold(command: Sequence[str]) -> None:
+    """Стать командой, оставив отметку database_in_use: она живёт, пока жив процесс."""
+    with database_in_use() as lock:
+        os.set_inheritable(lock, True)
+        os.execvp(command[0], command)
 
 
 def parse_utc(text: str) -> datetime:
     return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
-def _last_start(conn: sqlite3.Connection, only_ok: bool) -> datetime | None:
-    condition = " AND status = 'ok'" if only_ok else ""
+def _last_start(conn: sqlite3.Connection, service: str) -> datetime | None:
     row = conn.execute(
-        f"SELECT max(started_at) FROM sync_log WHERE service = ?{condition}", (COLLECTOR,)
+        "SELECT max(started_at) FROM sync_log WHERE service = ?", (service,)
     ).fetchone()
     return parse_utc(row[0]) if row[0] else None
 
 
-def plan(last_ok: date | None, today: date) -> list[list[str]]:
-    """Шаги цепочки. После простоя запрашиваются все дни с последней удачной синхронизации."""
-    days = SETTLED_AFTER_DAYS
-    steps = []
-    if last_ok is not None:
-        days += max(0, (today - last_ok).days)
-        if days > WINDOW_DAYS:  # больше sync за раз не умеет
-            start = last_ok - timedelta(days=SETTLED_AFTER_DAYS - 1)
-            steps.append(["collector", "backfill", "--from", start.isoformat()])
-            days = SETTLED_AFTER_DAYS
-    steps.append(["collector", "sync", "--days", str(days)])
-    return [*steps, ["normalizer", "run"], ["analytics", "run"]]
+def oldest_gap(conn: sqlite3.Connection, today: date) -> date | None:
+    """Самый старый пропущенный день среди тех, которые обычный sync уже не запросит.
+
+    Смотрим на сами данные, а не на успешность запусков. Пропущен день, которого нет или
+    который получен раньше, чем его увидел бы последний sync: Garmin досылает данные.
+    """
+    first = conn.execute("SELECT min(date_key) FROM raw_payloads").fetchone()[0]
+    if first is None:
+        return None
+    day = max(date.fromisoformat(first), today - timedelta(days=CATCH_UP_DAYS))
+    fetched = {
+        (row["endpoint"], row["date_key"])
+        for row in conn.execute(
+            "SELECT endpoint, date_key FROM raw_payloads"
+            " WHERE date_key >= ? AND date(fetched_at) >= date(date_key, ?)",
+            (day.isoformat(), f"+{SYNC_DAYS - 1} days"),
+        )
+    }
+    while day <= today - timedelta(days=SYNC_DAYS):
+        if any((endpoint, day.isoformat()) not in fetched for endpoint in endpoints.ALL):
+            return day
+        day += timedelta(days=1)
+    return None
 
 
 class Pipeline:
@@ -101,7 +153,7 @@ class Pipeline:
         try:
             with closing(connect()) as conn:
                 migrate(conn)
-                return _last_start(conn, only_ok=False)
+                return _last_start(conn, COLLECTOR)
         except (sqlite3.Error, OSError) as error:
             log.error("база недоступна: %s", error)
             return None
@@ -113,14 +165,11 @@ class Pipeline:
             with chain_lock() as lock:
                 with closing(connect()) as conn:
                     migrate(conn)
-                    last_ok = _last_start(conn, only_ok=True)
-                last_day = last_ok.astimezone(LOCAL_TZ).date() if last_ok else None
-                for step in plan(last_day, local_today()):
-                    name = " ".join(step)
-                    log.info("шаг: %s", name)
-                    code = self._run_step(step, lock)
-                    if code != 0:
-                        log.error("%s: код выхода %s, цепочка прервана", name, code)
+                if not self._step(["collector", "sync", "--days", str(SYNC_DAYS)], lock):
+                    return False
+                self._catch_up(lock)
+                for step in (["normalizer", "run"], ["analytics", "run"]):
+                    if self._stopping or not self._step(step, lock):
                         return False
         except AlreadyRunning:
             log.warning("цепочка уже работает, второй запуск пропущен")
@@ -130,6 +179,25 @@ class Pipeline:
             return False
         log.info("цепочка выполнена")
         return True
+
+    def _step(self, step: list[str], lock: int) -> bool:
+        name = " ".join(step)
+        log.info("шаг: %s", name)
+        code = self._run_step(step, lock)
+        if code != 0:
+            log.error("%s: код выхода %s", name, code)
+        return code == 0
+
+    def _catch_up(self, lock: int) -> None:
+        """Догнать дни, пропущенные за время простоя. Связь с Garmin только что была."""
+        now = datetime.now(UTC)
+        with closing(connect()) as conn:
+            gap = oldest_gap(conn, local_today())
+            last = _last_start(conn, BACKFILL_SERVICE)
+        if gap is None or (last is not None and timedelta() <= now - last < CATCH_UP_EVERY):
+            return
+        if not self._step(["collector", "backfill", "--from", gap.isoformat()], lock):
+            log.warning("пропущенные дни загружены не полностью, повтор через %s", CATCH_UP_EVERY)
 
     def _run_process(self, step: list[str], lock: int) -> int:
         # Дочерний процесс тоже держит блокировку: если убьют только нас, вторая не начнётся
@@ -151,11 +219,3 @@ class Pipeline:
                 process.wait()
             return 130
 
-
-def lock_is_free() -> bool:
-    """Для восстановления: не заменять базу, пока работает цепочка."""
-    try:
-        with chain_lock():
-            return True
-    except AlreadyRunning:
-        return False

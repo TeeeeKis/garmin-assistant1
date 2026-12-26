@@ -1,22 +1,28 @@
 """Расписание, бэкапы и предупреждения. Настоящие процессы и база, без сети и Docker."""
 
+import json
 import logging
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
 from bot.telegram import NotDelivered
+from collector import __main__ as cli
+from collector import sync
+from common import endpoints
 from common.db import connect
 from common.migrate import migrate
 from ops import backup, pipeline
 from ops.__main__ import main, read_expiry, read_interval
 from ops.backup import BackupError, list_backups, make_backup, restore
 from ops.guard import Guard
-from ops.pipeline import AlreadyRunning, Pipeline, chain_lock, plan
+from ops.pipeline import AlreadyRunning, Pipeline, chain_lock, oldest_gap
+from test_collector import garmin  # noqa: F401 фикстура
 
 TODAY = date(2026, 3, 20)
 NOON = datetime(2026, 3, 20, 12, 0, tzinfo=UTC)  # 13:00 в Берлине
@@ -56,23 +62,120 @@ def add_raw(conn, day="2026-03-19"):
 # Цепочка
 
 
-@pytest.mark.parametrize(("ago", "days"), [(0, 3), (1, 4), (10, 13), (25, 28)])
-def test_plan_covers_missed_days(ago, days):
-    steps = plan(TODAY - timedelta(days=ago), TODAY)
+def fetch(conn, first, last, on, skip=()):
+    """Как будто sync получил дни first..last в день on."""
+    for n in range((last - first).days + 1):
+        day = first + timedelta(days=n)
+        for endpoint in endpoints.ALL:
+            if (endpoint, day) not in skip:
+                conn.execute(
+                    "INSERT OR REPLACE INTO raw_payloads VALUES (?, ?, 'null', ?)",
+                    (endpoint, day.isoformat(), f"{on}T10:00:00Z"),
+                )
+
+
+def ago(days):
+    return TODAY - timedelta(days=days)
+
+
+def test_no_gap_in_normal_work_and_empty_base(live):
+    assert oldest_gap(live, TODAY) is None
+    for n in range(20, -1, -1):  # каждый день sync за 3 дня
+        fetch(live, ago(n + 2), ago(n), ago(n))
+    assert oldest_gap(live, TODAY) is None
+
+
+def test_gap_after_outage(live):
+    for n in range(20, 9, -1):
+        fetch(live, ago(n + 2), ago(n), ago(n))
+    # Последние два дня до обрыва получены рано: Garmin мог дослать данные
+    assert oldest_gap(live, TODAY) == ago(11)
+    fetch(live, ago(2), TODAY, TODAY)  # сегодняшний успех пропуск не прячет
+    assert oldest_gap(live, TODAY) == ago(11)
+    fetch(live, ago(11), ago(3), TODAY)
+    assert oldest_gap(live, TODAY) is None
+
+
+def test_gap_in_one_endpoint_and_age_limit(live):
+    fetch(live, ago(120), TODAY, TODAY + timedelta(days=5),
+          skip={(endpoints.HRV, ago(7)), (endpoints.SLEEP, ago(100))})
+    assert oldest_gap(live, TODAY) == ago(7)
+
+
+@needs_flock
+def test_failed_run_does_not_hide_gap(path, live, monkeypatch):
+    """Неудачный запуск не считается успешным: пропуск ищется по данным."""
+    monkeypatch.setattr(pipeline, "local_today", lambda: TODAY)
+    fetch(live, ago(20), ago(10), ago(5))
+    add_run(live, NOON, "error")
+    steps = []
+    chain = Pipeline(timedelta(hours=1), lambda step, lock: steps.append(step) or 0)
+    assert chain.run_once()
     assert steps == [
-        ["collector", "sync", "--days", str(days)], ["normalizer", "run"], ["analytics", "run"],
+        ["collector", "sync", "--days", "3"],
+        ["collector", "backfill", "--from", ago(9).isoformat()],
+        ["normalizer", "run"], ["analytics", "run"],
     ]
 
 
-def test_plan_without_history_and_with_clock_moved_back():
-    for last_ok in (None, TODAY + timedelta(days=5)):
-        assert plan(last_ok, TODAY)[0] == ["collector", "sync", "--days", "3"]
+@needs_flock
+def test_failed_catch_up_does_not_block_and_is_not_repeated_hourly(path, live, monkeypatch):
+    monkeypatch.setattr(pipeline, "local_today", lambda: TODAY)
+    fetch(live, ago(20), ago(10), ago(5))
+    steps = []
+
+    def run_step(step, lock):
+        steps.append(step[1])
+        if step[1] == "backfill":
+            add_run(live, datetime.now(UTC), "error", service="collector_backfill")
+            return 1
+        return 0
+
+    chain = Pipeline(timedelta(hours=1), run_step)
+    assert chain.run_once() and chain.run_once()
+    assert steps == ["sync", "backfill", "run", "run", "sync", "run", "run"]
+    live.execute("DELETE FROM sync_log")
+    add_run(live, datetime.now(UTC) - timedelta(hours=6), "error", service="collector_backfill")
+    assert chain.run_once()
+    assert steps[7:] == ["sync", "backfill", "run", "run"]
 
 
-def test_plan_after_long_outage_uses_backfill():
-    steps = plan(TODAY - timedelta(days=26), TODAY)
-    assert steps[0] == ["collector", "backfill", "--from", "2026-02-20"]
-    assert steps[1] == ["collector", "sync", "--days", "3"]
+@needs_flock
+@pytest.mark.parametrize("problem", ["две записи", "без даты"])
+def test_one_bad_day_does_not_stop_new_days(garmin, live, monkeypatch, problem):  # noqa: F811
+    """Настоящий collector, 30 дней подряд, в один из них Garmin всегда отвечает непонятно."""
+    bad = date(2026, 3, 14)  # рядом нет дней без ночи
+    normal = garmin.data
+
+    def data(path, query):
+        status, headers, body = normal(path, query)
+        if path == endpoints.SLEEP and query["startDate"] <= str(bad) <= query["endDate"]:
+            night = garmin.dataset.raw[endpoints.SLEEP, bad]
+            night = {**night, "calendarDate": str(bad) if problem == "две записи" else None}
+            others = [item for item in json.loads(body) if item["calendarDate"] != str(bad)]
+            body = json.dumps([*others, night, night])
+        return status, headers, body
+
+    monkeypatch.setattr(garmin, "data", data)
+    monkeypatch.setattr("collector.sync.real_sleep", lambda seconds: None)
+    monkeypatch.setattr("collector.sync.backfill.__defaults__", (lambda seconds: None,))
+    good = {}
+    for n in range(30):
+        today = date(2026, 3, 1) + timedelta(days=n)
+        for module in (cli, sync, pipeline):
+            monkeypatch.setattr(module, "local_today", lambda today=today: today)
+
+        def run_step(step, lock):
+            return cli.main(step[1:]) if step[0] == "collector" else 0
+
+        good[today] = Pipeline(timedelta(hours=1), run_step).run_once()
+    # sync берёт три дня и ещё один день запаса: дольше плохой день мешать не должен
+    failed = [day for day, ok in good.items() if not ok]
+    assert failed == [bad + timedelta(days=n) for n in range(4)]
+    saved = {row[0] for row in live.execute(
+        "SELECT date_key FROM raw_payloads WHERE endpoint = ?", (endpoints.SLEEP,))}
+    wanted = {str(date(2026, 3, 1) + timedelta(days=n)) for n in range(30)} - {str(bad)}
+    assert wanted <= saved and str(bad) not in saved
 
 
 @needs_flock
@@ -136,6 +239,42 @@ def test_schedule_survives_restart(live):
     assert chain.due(NOON - timedelta(minutes=1))  # часы перевели назад
 
 
+@needs_flock
+def test_restarted_schedule_waits_for_its_time(live, monkeypatch):
+    done = []
+    for minutes, expected in ((59, 0), (61, 1)):
+        live.execute("DELETE FROM sync_log")
+        add_run(live, datetime.now(UTC) - timedelta(minutes=minutes))
+        chain = Pipeline(timedelta(hours=1), lambda step, lock: done.append(step) or 0)
+        monkeypatch.setattr(pipeline.time, "sleep", chain.stop)
+        chain.run_forever()
+        assert len([step for step in done if step[1] == "sync"]) == expected
+
+
+@needs_flock
+def test_step_is_stopped_softly(path, monkeypatch, tmp_path):
+    (tmp_path / "soft.py").write_text(
+        "import sys, time\n"
+        "try:\n    open(sys.argv[1] + '.up', 'w').close()\n    time.sleep(60)\n"
+        "except KeyboardInterrupt:\n    open(sys.argv[1], 'w').close()\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    closed = tmp_path / "closed"
+    chain = Pipeline(timedelta(hours=1))
+    real_wait = subprocess.Popen.wait
+
+    def wait(process, timeout=None):
+        while not (tmp_path / "closed.up").exists():
+            time.sleep(0.01)
+        chain.stop()
+        return real_wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
+    with chain_lock() as lock:
+        assert chain._run_process(["soft", str(closed)], lock) == 130
+    assert closed.exists()
+
+
 def test_first_start_is_immediate(live):
     chain = Pipeline(timedelta(hours=1))
     assert chain._previous_start() is None
@@ -190,6 +329,30 @@ def test_failed_backup_keeps_previous(live, path, tmp_path, monkeypatch):
     assert not list(tmp_path.glob("*.partial"))
 
 
+def test_backup_with_failed_integrity_check_is_refused(live, path, tmp_path):
+    live.execute("PRAGMA ignore_check_constraints = ON")
+    live.execute("INSERT INTO journal (date, rpe, created_at) VALUES ('2026-03-20', 99, 'x')")
+    with pytest.raises(BackupError, match="повреждена"):
+        make_backup(path, tmp_path, TODAY)
+    assert list_backups(tmp_path) == []
+
+
+def test_count_and_copy_see_one_snapshot(live, path, tmp_path, monkeypatch):
+    real_count = backup.count_rows
+    calls = []
+
+    def count(conn):
+        found = real_count(conn)
+        if not calls:
+            add_raw(live)  # другой сервис пишет между подсчётом и копией
+        calls.append(found)
+        return found
+
+    monkeypatch.setattr(backup, "count_rows", count)
+    _, counts = make_backup(path, tmp_path, TODAY)
+    assert counts["raw_payloads"] == 0
+
+
 def test_restore_refuses_bad_sources(live, path, tmp_path):
     good, _ = make_backup(path, tmp_path, TODAY)
     broken = tmp_path / "broken.db"
@@ -226,7 +389,25 @@ def test_replace_is_refused_while_chain_works(live, path, tmp_path, capsys):
     make_backup(path, tmp_path / "backups", TODAY)
     with chain_lock():
         assert main(["restore", "latest", "--to", str(path), "--replace"]) == 1
-    assert "остановите" in capsys.readouterr().err
+    assert "docker compose stop" in capsys.readouterr().err
+
+
+@needs_flock
+def test_replace_is_refused_while_bot_works(live, path, tmp_path, capsys):
+    make_backup(path, tmp_path / "backups", TODAY)
+    restore_live = ["restore", "latest", "--to", str(path), "--replace"]
+    # Вместо бота любая команда: отметку держит сам процесс
+    held = subprocess.Popen(
+        [sys.executable, "-m", "ops", "hold", sys.executable, "-c", "print('up', flush=True); input()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    )
+    try:
+        assert held.stdout.readline().strip() == b"up"
+        assert main(restore_live) == 1
+        assert "docker compose stop" in capsys.readouterr().err
+    finally:
+        held.communicate(b"\n")
+    assert main(restore_live) == 0
 
 
 def test_cli_backup_and_restore(live, path, tmp_path, capsys):
