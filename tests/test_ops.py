@@ -170,9 +170,12 @@ def test_one_bad_day_does_not_stop_new_days(garmin, live, monkeypatch, problem):
             return cli.main(step[1:]) if step[0] == "collector" else 0
 
         good[today] = Pipeline(timedelta(hours=1), run_step).run_once()
-    # sync берёт три дня и ещё один день запаса: дольше плохой день мешать не должен
-    failed = [day for day, ok in good.items() if not ok]
-    assert failed == [bad + timedelta(days=n) for n in range(4)]
+    assert len(good) == 30 and all(good.values())  # ни одной остановки, даже в сам плохой день
+    notes = live.execute(
+        "SELECT count(*) FROM sync_log"
+        " WHERE service = 'collector' AND status = 'ok' AND error LIKE 'сон:%'"
+    ).fetchone()[0]
+    assert notes == 4  # плохой день виден, пока он в запросе: три дня и день запаса
     saved = {row[0] for row in live.execute(
         "SELECT date_key FROM raw_payloads WHERE endpoint = ?", (endpoints.SLEEP,))}
     wanted = {str(date(2026, 3, 1) + timedelta(days=n)) for n in range(30)} - {str(bad)}
